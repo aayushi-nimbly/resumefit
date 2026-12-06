@@ -1,0 +1,12 @@
+# Your own experience data, resumes and outputs never leave your machine.
+data/
+out/
+*.db
+.env
+
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
