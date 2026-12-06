@@ -12,8 +12,8 @@ adds a skill or claim your work history can't back.
 Everything runs locally: one SQLite file, and local models through
 [Ollama](https://ollama.com) by default. No Docker, no database server.
 
-> **Status:** early development. The experience store and search are done; resume editing is
-> next. See [Roadmap](#roadmap).
+> **Status:** early development. The experience store, search and in-place PDF editing are
+> done; job-description matching and the edit planner are next. See [Roadmap](#roadmap).
 
 ---
 
@@ -57,6 +57,31 @@ challenge, outcome, plus one per PR), and found with hybrid search:
 - merged with **Reciprocal Rank Fusion**.
 
 Re-importing is incremental: only chunks whose text changed are re-embedded.
+
+### Editing the PDF in place
+
+A PDF has no bullets, only positioned text, so ResumeFit rebuilds the structure and then edits
+only the text it changes:
+
+- **Layout:** text spans are grouped into rows by baseline, then into sections (all-caps
+  headings), entries (role, dates), bullets (rows starting with a bullet glyph, plus the
+  indented rows that follow) and `Label: values` skill rows. Bold phrases inside bullets are kept
+  as `**markup**`.
+- **Fonts by measurement:** PDFs embed font subsets, and browser-made PDFs embed them without a
+  character map, so new text can't be typed with them. ResumeFit finds the full font (in
+  `data/fonts`, the system font folders, or Google Fonts via `resumefit fonts fetch`) and picks
+  the weight and optical size whose widths reproduce the PDF's own text. It also measures how the
+  document spaces words. A style without a close match is never written in a lookalike font.
+- **Same line breaks:** the wrap width is inferred from the document's own line breaks, and an
+  edit only goes ahead if it needs exactly as many lines as the original bullet, so nothing else
+  on the page moves.
+- **True replacement:** the old text is removed with a redaction (gone from the text layer, not
+  covered up) and the new text is written at the original baselines, size and colour.
+- **Verified:** both versions are rendered, and the edit is rejected unless no pixel outside the
+  edited lines changed and the text layer reads back as the new text.
+
+Rewriting every bullet of a real one-page resume with its unchanged text reproduces the page
+with no visible difference, and real edits change 0 pixels outside the edited bullets.
 
 ---
 
@@ -114,6 +139,9 @@ Changing the embedding model is safe: chunks are re-embedded on the next `resume
 | `resumefit status` | What's imported, embedding progress, whether the model is reachable |
 | `resumefit search "<query>"` | Search your experience (`--mode hybrid\|vector\|keyword`, `-v` for text) |
 | `resumefit eval <questions.json>` | Measure search quality on a labelled question set |
+| `resumefit inspect <resume.pdf>` | Show how the resume was read: sections, bullet ids, skills, matched fonts |
+| `resumefit edit <resume.pdf> --bullet b3 --text "..."` | Replace one bullet in place (bold with `**...**`) and verify it |
+| `resumefit fonts fetch <resume.pdf>` | Download fonts the resume needs from Google Fonts |
 | `resumefit schema` | Print the experience file JSON Schema |
 
 ---
@@ -145,9 +173,8 @@ uv run resumefit eval examples/eval-questions.json --out eval/results-sample.md
 
 1. ~~Experience store: schema, validation, SQLite, incremental embeddings, LLM providers~~
 2. ~~Hybrid search + evaluation~~
-3. PDF layout parser: sections, roles, bullets, skills, with each bullet's exact position
-4. In-place PDF writer: same font, size and color; edits measured to fit their lines; pixel
-   check that nothing outside the edited areas changed; text-layer check for ATS parsers
+3. ~~PDF layout parser: sections, roles, bullets, skills, with each bullet's exact position~~
+4. ~~In-place PDF writer: matched fonts, same line breaks, pixel and text-layer verification~~
 5. Job description from text or URL, requirement coverage, edit planner with a change budget,
    honesty checks (every edited bullet cites evidence; numbers only from recorded metrics)
 6. `resumefit tailor`: review changes in the terminal, write the edited PDF and a gap report
@@ -161,4 +188,6 @@ uv run --group dev pytest
 uv run --group dev ruff check . && uv run --group dev ruff format --check .
 ```
 
-Tests use a deterministic fake model, so they need neither Ollama nor network access.
+Tests use a deterministic fake model and a synthetic resume PDF, so they need neither Ollama nor
+network access. The test font is a small subset of [Nunito Sans](https://github.com/googlefonts/NunitoSans)
+(SIL Open Font License, [`tests/fixtures/fonts/OFL.txt`](tests/fixtures/fonts/OFL.txt)).

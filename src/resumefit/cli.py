@@ -132,6 +132,107 @@ def cmd_schema(args: argparse.Namespace) -> int:
     return 0
 
 
+def _open_resume(path: Path):
+    from resumefit.resume.document import Resume
+    from resumefit.resume.fonts import font_dirs
+
+    return Resume.open(path, font_dirs(get_settings().resumefit_home))
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    resume = _open_resume(args.pdf)
+    layout = resume.layout
+    print(
+        f"{args.pdf}: {layout.page_count} page(s), body text {layout.body_size} pt, "
+        f"bullet wrap width {resume.wrap_width:.1f} pt"
+    )
+    print("\nFonts:")
+    for key, match in resume.fonts.matched.items():
+        mark = "✓" if match.usable else "✗"
+        where = ", ".join(f"{k}={v:g}" for k, v in match.location.items())
+        print(
+            f"  {mark} {key} → {match.source.name}{f' ({where})' if where else ''}, "
+            f"mean error {match.mean_error:.2f} pt"
+        )
+    for key, reason in resume.fonts.unmatched.items():
+        if key not in resume.fonts.matched:
+            print(f"  ✗ {key}: {reason}")
+    if resume.fonts.unmatched:
+        print("  Bullets in these styles can't be edited. Try `resumefit fonts fetch <pdf>`,")
+        print(f"  or copy the font files into {get_settings().resumefit_home / 'fonts'}.")
+
+    for section in layout.sections:
+        print(f"\n{section.title.upper()}")
+        for skill in section.skills:
+            print(f"  [{skill.id}] {skill.label}: {', '.join(skill.values)}")
+        for entry in section.entries:
+            if entry.heading:
+                print(f"  {entry.title}")
+            for bullet in entry.bullets:
+                blocked = resume.editable_styles(bullet)
+                note = f"  (not editable: {', '.join(map(str, blocked))})" if blocked else ""
+                lines = f"{bullet.line_count} line" + ("s" if bullet.line_count > 1 else "")
+                text = resume.markup(bullet.id) if args.verbose else bullet.text[:80] + "…"
+                print(f"    [{bullet.id}] ({lines}) {text}{note}")
+    return 0
+
+
+def cmd_fonts_fetch(args: argparse.Namespace) -> int:
+    from resumefit.resume.fonts import fetch_google_font
+
+    families = set(args.family or [])
+    if args.pdf:
+        resume = _open_resume(args.pdf)
+        families |= {key.family for key in resume.fonts.unmatched}
+        if not families:
+            print("✓ Every text style in this PDF already has a matching font.")
+            return 0
+    if not families:
+        print("✗ Give a PDF or --family NAME.")
+        return 1
+    dest = get_settings().resumefit_home / "fonts"
+    status = 0
+    for family in sorted(families):
+        saved = fetch_google_font(family, dest)
+        if saved:
+            print(f"✓ {family}: saved {len(saved)} file(s) to {dest}")
+        else:
+            print(f"✗ {family}: not found on Google Fonts; copy its font files into {dest}")
+            status = 1
+    return status
+
+
+def cmd_edit(args: argparse.Namespace) -> int:
+    from resumefit.resume.writer import Edit, FitError
+
+    resume = _open_resume(args.pdf)
+    try:
+        edit = Edit(resume.bullet(args.bullet), args.text)
+    except KeyError as exc:
+        print(f"✗ {exc.args[0]}")
+        return 1
+    problem = resume.check(edit)
+    if problem:
+        print(f"✗ Can't apply: {problem}")
+        return 1
+    out = args.out or Path("out") / f"{args.pdf.stem}-edited.pdf"
+    try:
+        outcome = resume.apply([edit], out)
+    except FitError as exc:
+        print(f"✗ Can't apply: {exc}")
+        return 1
+    v = outcome.verification
+    print(f"Before: {resume.markup(args.bullet)}")
+    print(f"After:  {args.text}")
+    print(
+        f"{'✓' if v.changed_pixels_outside == 0 else '✗'} Pixels changed outside the bullet: "
+        f"{v.changed_pixels_outside}"
+    )
+    print(f"{'✓' if all(v.text_ok.values()) else '✗'} Text layer reads back as the new text")
+    print(f"Written to {outcome.path}")
+    return 0 if v.ok else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="resumefit",
@@ -168,6 +269,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--modes", default="vector,keyword,hybrid")
     p.add_argument("--out", type=Path, help="write the Markdown report here")
     p.set_defaults(func=cmd_eval)
+
+    p = sub.add_parser("inspect", help="show how a resume PDF was read: sections, bullets, fonts")
+    p.add_argument("pdf", type=Path)
+    p.add_argument("-v", "--verbose", action="store_true", help="show full bullet text")
+    p.set_defaults(func=cmd_inspect)
+
+    p = sub.add_parser("fonts", help="manage fonts used to write into resumes")
+    fonts = p.add_subparsers(dest="fonts_command", required=True)
+    f = fonts.add_parser("fetch", help="download missing fonts from Google Fonts")
+    f.add_argument("pdf", type=Path, nargs="?", help="fetch whatever this resume needs")
+    f.add_argument("--family", action="append", help="a font family name, e.g. 'Lato'")
+    f.set_defaults(func=cmd_fonts_fetch)
+
+    p = sub.add_parser("edit", help="replace one bullet's text in place (for trying edits)")
+    p.add_argument("pdf", type=Path)
+    p.add_argument("--bullet", required=True, help="bullet id from `resumefit inspect`, e.g. b3")
+    p.add_argument("--text", required=True, help="new text; mark bold with **like this**")
+    p.add_argument("--out", type=Path)
+    p.set_defaults(func=cmd_edit)
 
     p = sub.add_parser("schema", help="print the experience file JSON Schema")
     p.add_argument("--out", type=Path)
