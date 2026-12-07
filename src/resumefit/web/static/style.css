@@ -45,6 +45,8 @@
   }
 }
 * { box-sizing: border-box; }
+/* Elements toggled with the `hidden` attribute must stay hidden whatever their display rule. */
+[hidden] { display: none !important; }
 body {
   margin: 0;
   font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
