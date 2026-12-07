@@ -217,7 +217,32 @@ textarea:focus { outline: 2px solid var(--accent-soft); border-color: var(--acce
 .file-btn input { display: none; }
 .file-btn span { display: inline-block; }
 
+.mode { display: flex; align-items: center; gap: 0; flex-wrap: wrap; }
+.seg { border: 1px solid var(--line); background: var(--card); color: var(--muted); padding: 7px 14px; }
+.seg:first-child { border-radius: 8px 0 0 8px; }
+.seg:nth-child(2) { border-radius: 0 8px 8px 0; border-left: 0; }
+.seg.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; border-color: var(--accent); }
+#mode-help { margin-left: 12px; max-width: 360px; }
+.row-right { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.edit textarea { width: 100%; min-height: 54px; font-size: 13.5px; margin-top: 4px; }
+.edit .fit { margin-top: 6px; font-size: 12px; color: var(--error); }
+.edit .remove { margin-left: auto; background: none; border: 0; color: var(--muted); font-size: 18px; }
+.badge.src-evidence { background: var(--strong-soft); color: var(--strong); }
+.badge.src-confirmed { background: var(--partial-soft); color: var(--partial); }
+.badge.src-edited { background: var(--accent-soft); color: var(--accent); }
+.add-line { margin: 4px 0 12px; }
+.add-line select { padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--text); max-width: 100%; }
+#preview-area { margin: 14px 0; }
+#preview-area .page { max-width: 640px; display: block; }
+.stretch { border-left: 4px solid var(--partial); }
+.have { display: grid; grid-template-columns: 22px minmax(120px, 200px) 1fr minmax(160px, 260px); gap: 10px; align-items: center; padding: 8px 0; border-top: 1px solid var(--line); }
+.have:first-of-type { border-top: 0; }
+.have input[type=text], .have select { width: 100%; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font: inherit; font-size: 13px; }
+.hint { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+
 @media (max-width: 860px) {
+  .have { grid-template-columns: 22px 1fr; }
+  .have input[type=text], .have select { grid-column: 2; }
   .grid2, .library-layout, .resume-layout, .result-body, .reuse-body { grid-template-columns: 1fr; }
   .status { margin-left: 0; }
   main { padding: 16px; }

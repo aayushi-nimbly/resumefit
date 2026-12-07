@@ -282,8 +282,9 @@ def _review(edits, accept_all: bool):
 
 def cmd_tailor(args: argparse.Namespace) -> int:
     from resumefit.jd import JDError
+    from resumefit.planner import Confirmed
     from resumefit.resume.fonts import font_dirs
-    from resumefit.tailor import TailorError, deliver, finish, prepare
+    from resumefit.tailor import TailorError, deliver, finish, prepare, replan
 
     settings = get_settings()
     try:
@@ -296,9 +297,30 @@ def cmd_tailor(args: argparse.Namespace) -> int:
     with _store() as store:
         try:
             print("Reading the job description…")
+            mode = "stretch" if args.stretch or args.have else "realistic"
             prepared = prepare(
-                store, llm, jd, base, font_dirs(settings.resumefit_home), fresh=args.fresh
+                store,
+                llm,
+                jd,
+                base,
+                font_dirs(settings.resumefit_home),
+                fresh=args.fresh,
+                mode=mode,
             )
+            if args.have and prepared.decision.reuse is None:
+                confirmed = []
+                for item in args.have:
+                    name, _, note = item.partition(":")
+                    confirmed.append(Confirmed(name.strip(), note.strip()))
+                replan(
+                    store,
+                    llm,
+                    prepared,
+                    base,
+                    font_dirs(settings.resumefit_home),
+                    mode="stretch",
+                    confirmed=confirmed,
+                )
         except TailorError as exc:
             print(f"✗ {exc}")
             return 1
@@ -513,6 +535,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out-dir", type=Path, default=Path("out"))
     p.add_argument("--fresh", action="store_true", help="make a new one even if one fits")
     p.add_argument("-y", "--yes", action="store_true", help="accept every proposed change")
+    p.add_argument("--stretch", action="store_true", help="stretch mode: reword more of the resume")
+    p.add_argument(
+        "--have",
+        action="append",
+        metavar="SKILL[:NOTE]",
+        help="a skill you have that your data doesn't show (implies --stretch), "
+        "e.g. --have 'Kubernetes: deployed my side projects with Helm'",
+    )
     p.set_defaults(func=cmd_tailor)
 
     p = sub.add_parser("library", help="resumes generated so far, by category")

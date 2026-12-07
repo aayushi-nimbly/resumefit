@@ -57,16 +57,22 @@ function words(text) {
   return out;
 }
 
+// Words match regardless of trailing punctuation: "CI/CD" then "CI/CD," is not a change.
+function same(x, y) {
+  const key = (t) => t.w.replace(/[,;:.]+$/, "");
+  return key(x) === key(y) && x.bold === y.bold;
+}
+
 function diffWords(a, b) {
   const n = a.length, m = b.length;
   const dp = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
   for (let i = n - 1; i >= 0; i--)
     for (let j = m - 1; j >= 0; j--)
-      dp[i][j] = a[i].w === b[j].w ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      dp[i][j] = same(a[i], b[j]) ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
   const ops = [];
   let i = 0, j = 0;
   while (i < n && j < m) {
-    if (a[i].w === b[j].w) { ops.push(["=", a[i], b[j]]); i++; j++; }
+    if (same(a[i], b[j])) { ops.push(["=", a[i], b[j]]); i++; j++; }
     else if (dp[i + 1][j] >= dp[i][j + 1]) { ops.push(["-", a[i]]); i++; }
     else { ops.push(["+", b[j]]); j++; }
   }
@@ -214,6 +220,23 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("#modal"
 // ---------- tailor ----------
 
 let session = null;
+let mode = "realistic";
+
+const MODE_HELP = {
+  realistic: "Only changes backed by your work history.",
+  stretch: "Also adds skills you confirm you have, and rewords more of the resume.",
+};
+
+function setMode(value) {
+  mode = value;
+  $$(".seg").forEach((b) => {
+    b.classList.toggle("active", b.dataset.mode === value);
+    b.setAttribute("aria-checked", String(b.dataset.mode === value));
+  });
+  $("#mode-help").textContent = MODE_HELP[value];
+}
+$$(".seg").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode)));
+setMode("realistic");
 
 const STEPS = [
   "Reading the job description…",
@@ -241,7 +264,7 @@ async function analyse(fresh) {
     session = await api("/api/tailor", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ jd, fresh: fresh ?? $("#fresh").checked }),
+      body: JSON.stringify({ jd, fresh: fresh ?? $("#fresh").checked, mode }),
     });
     renderTailor(session);
   } catch (e) {
@@ -323,50 +346,251 @@ function renderTailor(s) {
     : `<p class="muted">Nothing to flag.</p>`;
   $("#notes-card").hidden = !p;
 
-  // Plan
+  renderPlan(s);
+}
+
+// ---------- plan: stretch, editing, preview ----------
+
+const SOURCE_LABEL = {
+  evidence: "Backed by your work",
+  confirmed: "Confirmed by you",
+  edited: "Edited by you",
+};
+
+function blockById(id) {
+  return (session?.blocks ?? []).find((b) => b.id === id);
+}
+
+function renderPlan(s) {
+  const plan = s.plan;
   const planCard = $("#plan-card");
-  planCard.hidden = !plan;
-  if (plan) {
-    $("#budget").textContent = `at most ${plan.budget} bullet changes, so the resume stays recognisably yours`;
-    const edits = $("#edits");
-    if (!plan.edits.length) {
-      edits.innerHTML = `<p class="muted">No changes needed or possible. Creating the resume saves your base resume for this job, so it can be reused later.</p>`;
-    } else {
-      edits.innerHTML = plan.edits.map((e) => {
-        const d = diffHtml(e.before, e.after);
-        const where = e.kind === "skills" ? "Skills row" : "Bullet";
-        return `
-          <div class="edit" data-index="${e.index}">
-            <div class="edit-top">
-              <input type="checkbox" checked aria-label="Keep this change">
-              <span class="badge grey">${where} ${esc(e.id)}</span>
-              <span>shows <b>${e.requirements.map(esc).join(", ")}</b></span>
-              ${e.project ? `<span class="muted small">· ${esc(e.project)}</span>` : ""}
-            </div>
-            <div class="diff">
-              <span class="k">Before</span><div>${d.before}</div>
-              <span class="k">After</span><div>${d.after}</div>
-            </div>
-            <div class="evidence">Evidence: ${e.evidence.slice(0, 3).map(esc).join(" · ")}</div>
-          </div>`;
-      }).join("");
-      $$(".edit input", edits).forEach((box) => box.addEventListener("change", () => {
-        box.closest(".edit").classList.toggle("off", !box.checked);
-        updateCreate();
-      }));
-    }
-    updateCreate();
+  planCard.hidden = !plan && !s.blocks.length;
+  $("#preview-area").hidden = true;
+  renderStretch(s);
+  if (!plan) {
+    $("#edits").innerHTML = "";
+    $("#budget").textContent = "";
+    planCard.hidden = true;
+    return;
   }
+  $("#budget").textContent = plan.mode === "stretch"
+    ? `Stretch mode · suggestions limited to ${plan.budget} bullets`
+    : `Realistic mode · suggestions limited to ${plan.budget} bullets, so the resume stays recognisably yours`;
+  $("#edits").innerHTML = plan.edits.length
+    ? ""
+    : `<p class="muted none-yet">No suggested changes${plan.mode === "realistic" ? " backed by your data" : ""}. You can still edit any line below, or save your base resume for this job.</p>`;
+  for (const e of plan.edits) addEditCard({
+    id: e.id, kind: e.kind, before: e.before, after: e.after, source: e.source,
+    requirements: e.requirements, project: e.project, evidence: e.evidence,
+  });
+  const select = $("#add-line");
+  select.innerHTML = `<option value="">+ Edit another line…</option>` + s.blocks
+    .filter((b) => b.editable)
+    .map((b) => `<option value="${esc(b.id)}">${esc(b.id)} · ${esc(b.where)} — ${esc(b.markup.replace(/\*\*/g, "").slice(0, 70))}…</option>`)
+    .join("");
+  updateCreate();
+}
+
+function addEditCard(e) {
+  const edits = $("#edits");
+  if ($(`.edit[data-id="${CSS.escape(e.id)}"]`, edits)) return;
+  $(".none-yet", edits)?.remove();
+  const card = document.createElement("div");
+  card.className = "edit";
+  card.dataset.id = e.id;
+  card.dataset.before = e.before;
+  card.dataset.suggested = e.after;
+  card.dataset.source = e.source;
+  const where = e.kind === "skills" ? "Skills row" : "Bullet";
+  const block = blockById(e.id);
+  card.innerHTML = `
+    <div class="edit-top">
+      <input type="checkbox" checked aria-label="Include this change">
+      <span class="badge grey">${where} ${esc(e.id)}</span>
+      <span class="badge src-${esc(e.source)}">${SOURCE_LABEL[e.source] ?? esc(e.source)}</span>
+      ${e.requirements.length ? `<span>shows <b>${e.requirements.map(esc).join(", ")}</b></span>` : ""}
+      ${e.project ? `<span class="muted small">· ${esc(e.project)}</span>` : ""}
+      ${block ? `<span class="muted small">· ${block.lines} line${block.lines > 1 ? "s" : ""}, must stay ${block.lines}</span>` : ""}
+      <button class="remove" title="Remove">×</button>
+    </div>
+    <div class="diff">
+      <span class="k">Before</span><div class="before-view"></div>
+      <span class="k">After</span><div class="after-view"></div>
+      <span class="k">Edit</span><div><textarea spellcheck="true"></textarea><div class="fit" hidden></div></div>
+    </div>
+    ${e.evidence?.length ? `<div class="evidence">Evidence: ${e.evidence.slice(0, 3).map(esc).join(" · ")}</div>` : ""}`;
+  const area = $("textarea", card);
+  area.value = e.after;
+  const refresh = () => {
+    const d = diffHtml(card.dataset.before, area.value);
+    $(".before-view", card).innerHTML = d.before;
+    $(".after-view", card).innerHTML = d.after;
+    const edited = area.value.trim() !== card.dataset.suggested.trim();
+    const badge = $(".badge[class*=src-]", card);
+    const source = edited ? "edited" : card.dataset.source;
+    badge.className = `badge src-${source}`;
+    badge.textContent = SOURCE_LABEL[source];
+    $(".fit", card).hidden = true;
+  };
+  area.addEventListener("input", () => {
+    refresh();
+    updateCreate();
+    $("#preview-area").hidden = true;
+  });
+  $("input[type=checkbox]", card).addEventListener("change", (ev) => {
+    card.classList.toggle("off", !ev.target.checked);
+    updateCreate();
+  });
+  $(".remove", card).addEventListener("click", () => { card.remove(); updateCreate(); });
+  refresh();
+  edits.appendChild(card);
+  updateCreate();
+}
+
+$("#add-line").addEventListener("change", (ev) => {
+  const block = blockById(ev.target.value);
+  ev.target.value = "";
+  if (!block) return;
+  addEditCard({
+    id: block.id, kind: block.kind, before: block.markup, after: block.markup,
+    source: "edited", requirements: [], project: null, evidence: [],
+  });
+  const card = $(`.edit[data-id="${CSS.escape(block.id)}"]`);
+  card.scrollIntoView({ behavior: "smooth", block: "center" });
+  $("textarea", card).focus();
+});
+
+function currentChanges() {
+  return $$("#edits .edit")
+    .filter((card) => $("input[type=checkbox]", card).checked)
+    .map((card) => ({ id: card.dataset.id, text: $("textarea", card).value.trim() }))
+    .filter((c) => c.text && c.text !== $(`.edit[data-id="${CSS.escape(c.id)}"]`).dataset.before);
 }
 
 function updateCreate() {
-  const n = $$("#edits .edit input:checked").length;
-  $("#create").textContent = n ? `Create resume with ${n} change${n > 1 ? "s" : ""}` : "Save base resume for this job";
+  const n = currentChanges().length;
+  $("#create").textContent = n ? `Save & download (${n} change${n > 1 ? "s" : ""})` : "Save base resume for this job";
 }
+
+function showFitProblems(problems) {
+  for (const card of $$("#edits .edit")) {
+    const why = problems[card.dataset.id];
+    const box = $(".fit", card);
+    box.hidden = !why;
+    box.textContent = why ? `Doesn't fit: ${why}` : "";
+  }
+}
+
+$("#preview").addEventListener("click", async () => {
+  if (!session) return;
+  const button = $("#preview");
+  button.disabled = true;
+  button.textContent = "Rendering…";
+  try {
+    const result = await api(`/api/tailor/${session.id}/preview`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ changes: currentChanges() }),
+    });
+    showFitProblems(result.problems);
+    if (result.preview_url) {
+      $("#draft").src = cacheBust(result.preview_url);
+      $("#preview-area").hidden = false;
+      $("#preview-area").scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  } catch (e) {
+    showError($("#tailor-error"), e);
+  } finally {
+    button.disabled = false;
+    button.textContent = "Preview";
+  }
+});
+$("#draft").addEventListener("click", (ev) => openPreview(ev.target.src));
+
+// ---------- stretch mode ----------
+
+function renderStretch(s) {
+  const card = $("#stretch-card");
+  const plan = s.plan;
+  if (!plan || !s.profile) { card.hidden = true; return; }
+  const candidates = [
+    ...plan.unplaced.filter((name) => !plan.confirmed.includes(name)).map((name) => ({ name, backed: !(name in (plan.why_unplaced ?? {})) || session?.profile?.requirements.some((r) => r.name === name && r.coverage !== "none") })),
+    ...plan.gaps.map((g) => ({ name: g.name, backed: false, importance: g.importance })),
+  ];
+  if (plan.mode !== "stretch") {
+    card.hidden = !candidates.length;
+    card.innerHTML = `<div class="hint">
+      <div><b>${candidates.length} requirement${candidates.length === 1 ? "" : "s"} not on your resume</b>
+      <div class="muted small">${candidates.map((c) => esc(c.name)).join(", ")}. If you have some of these, Stretch mode lets you add them.</div></div>
+      <button class="secondary" id="to-stretch">Switch to Stretch</button></div>`;
+    $("#to-stretch")?.addEventListener("click", () => replan([]));
+    return;
+  }
+  card.hidden = false;
+  const bullets = s.blocks.filter((b) => b.kind === "bullet" && b.editable);
+  const options = `<option value="">Skills section only</option>` + bullets
+    .map((b) => `<option value="${esc(b.id)}">Also in ${esc(b.id)}: ${esc(b.markup.replace(/\*\*/g, "").slice(0, 50))}…</option>`).join("");
+  const confirmed = plan.confirmed.map((name) => ({ name, backed: true, done: true }));
+  const rows = [...confirmed, ...candidates];
+  card.innerHTML = `
+    <h3>Skills you have that your data doesn't show</h3>
+    <p class="muted small">Tick only what you can talk about in an interview. Ticked skills go into the matching skills row, and into a bullet if you pick one (your note is used as the evidence, so say where you used it). They're marked “Confirmed by you”.</p>
+    ${rows.length ? rows.map((c, i) => `
+      <div class="have" data-name="${esc(c.name)}">
+        <input type="checkbox" id="have-${i}" ${c.done || c.backed ? "checked" : ""}>
+        <label for="have-${i}"><b>${esc(c.name)}</b><div class="muted small">${esc(haveStatus(c, plan))}</div></label>
+        <input type="text" placeholder="Where you used it (e.g. 'side project, 2024: deployed with Helm')">
+        <select>${options}</select>
+      </div>`).join("") : `<p class="muted">Nothing missing: the resume already shows everything this job asks for that we could find.</p>`}
+    ${rows.length ? `<div class="row end"><button class="primary" id="apply-stretch">Update changes</button></div>` : ""}`;
+  $("#apply-stretch")?.addEventListener("click", () => {
+    const picked = $$("#stretch-card .have")
+      .filter((row) => $("input[type=checkbox]", row).checked)
+      .map((row) => ({
+        name: row.dataset.name,
+        note: $("input[type=text]", row).value.trim(),
+        bullet: $("select", row).value || null,
+      }));
+    replan(picked);
+  });
+}
+
+function haveStatus(c, plan) {
+  if (c.done) return "✓ added";
+  const why = plan.why_unplaced?.[c.name];
+  if (why) return `not added: ${why}`;
+  const req = session?.profile?.requirements.find((r) => r.name === c.name);
+  if (req?.coverage !== "none" && req?.reason?.startsWith("Implied")) return "implied by your work";
+  if (c.backed) return "backed by your work · no place found yet";
+  return c.importance === "nice_to_have" ? "nice to have · not in your data" : "not in your data";
+}
+
+async function replan(confirmed) {
+  if (!session) return;
+  const error = $("#tailor-error");
+  error.hidden = true;
+  $("#tailor-loading").hidden = false;
+  $("#loading-step").textContent = confirmed.length ? "Adding the skills you confirmed…" : "Planning in Stretch mode…";
+  $("#tailor-loading").scrollIntoView({ behavior: "smooth", block: "center" });
+  try {
+    session = await api(`/api/tailor/${session.id}/replan`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "stretch", confirmed }),
+    });
+    setMode("stretch");
+    renderTailor(session);
+  } catch (e) {
+    showError(error, e);
+  } finally {
+    $("#tailor-loading").hidden = true;
+  }
+}
+
+// ---------- save ----------
 
 $("#create").addEventListener("click", async () => {
   if (!session) return;
-  const accepted = $$("#edits .edit").filter((el) => $("input", el).checked).map((el) => Number(el.dataset.index));
   const button = $("#create");
   button.disabled = true;
   button.textContent = "Writing and verifying the PDF…";
@@ -374,18 +598,19 @@ $("#create").addEventListener("click", async () => {
     const done = await api(`/api/tailor/${session.id}/finish`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ accepted }),
+      body: JSON.stringify({ changes: currentChanges() }),
     });
     const e = done.entry;
     $("#plan-card").hidden = true;
+    $("#stretch-card").hidden = true;
     $("#created-card").innerHTML = `
       <div class="card result"><div class="result-body">
         <div>
-          <h3>✓ Resume created and saved to your library</h3>
+          <h3>✓ Resume saved to your library</h3>
           <p><b>${esc(e.label)}</b> <span class="badge">${esc(e.category)}</span></p>
           <p>Requirements your experience backs that the resume shows:</p>
           <p><span class="stat">${done.shown_before.length} → ${done.shown_after.length}</span> <span class="muted">of ${done.backed.length}</span></p>
-          <p class="muted small">Verified: nothing outside the changed lines moved, and the text layer (what ATS systems read) matches. Changes are highlighted in the preview only.</p>
+          <p class="muted small">Verified: nothing outside the changed lines moved, and the text layer (what ATS systems read) matches. Highlights are only in the preview.</p>
           <div class="actions">
             <a class="primary" href="${e.pdf_url}" download>Download PDF</a>
             <button class="secondary" id="go-library">Open library</button>
@@ -395,10 +620,24 @@ $("#create").addEventListener("click", async () => {
       </div></div>`;
     $("#go-library").addEventListener("click", () => showTab("library"));
     $("#created-card .thumb").addEventListener("click", (ev) => openPreview(ev.target.src));
+    // Start the download straight away.
+    const link = document.createElement("a");
+    link.href = e.pdf_url;
+    link.download = "";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
     session = null;
   } catch (err) {
+    if (err.details?.errors) {
+      const problems = {};
+      for (const line of err.details.errors) {
+        const [id, ...why] = line.split(": ");
+        problems[id] = why.join(": ");
+      }
+      showFitProblems(problems);
+    }
     showError($("#tailor-error"), err);
-    window.scrollTo({ top: 0, behavior: "smooth" });
   } finally {
     button.disabled = false;
     updateCreate();
@@ -469,7 +708,8 @@ async function showEntry(id) {
   const changes = e.changes.length
     ? e.changes.map((c) => {
         const d = diffHtml(c.before, c.after);
-        return `<div class="change"><div class="small muted"><code>${esc(c.bullet)}</code> · shows ${c.requirements.map(esc).join(", ")}</div>
+        const source = c.source ?? "evidence";
+        return `<div class="change"><div class="small muted"><code>${esc(c.bullet)}</code> <span class="badge src-${esc(source)}">${SOURCE_LABEL[source] ?? esc(source)}</span>${c.requirements.length ? ` · shows ${c.requirements.map(esc).join(", ")}` : ""}</div>
           <div class="diff"><span class="k">Before</span><div>${d.before}</div><span class="k">After</span><div>${d.after}</div></div></div>`;
       }).join("")
     : `<p class="muted">No changes: your base resume already fit this job.</p>`;

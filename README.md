@@ -80,7 +80,24 @@ Re-importing is incremental: only chunks whose text changed are re-embedded.
 4. **Checks every rewrite by code:** no new or dropped numbers, no skill the project didn't
    use hands-on, most words from the bullet or its evidence, most of the original kept, and the
    same number of lines in the PDF. Failing rewrites get a retry with the reason, then are dropped.
-5. **You review each change** (`--yes` accepts all), then the PDF is written and verified.
+5. **You review each change** (`--yes` accepts all), then the PDF is written and verified. In the
+   web UI every change is editable, you can edit any other bullet or skills row too, and
+   *Preview* shows the draft (and which lines no longer fit) before you save and download.
+
+Coverage also counts **engineering fundamentals** your history implies: code review and version
+control are *proven* by your merged PRs; OOP, design patterns and data structures are *implied*
+by sustained production work, and labelled as such.
+
+#### Two modes
+
+- **Realistic** (default): only changes backed by your work history.
+- **Stretch:** for skills you really have that your data doesn't show. Tick “I have this” for
+  missing requirements, optionally say where you used it, and pick a bullet to mention it in.
+  Ticked skills go into the skills row of their kind (by your data, a built-in map of skill
+  kinds, or the model) and into the chosen bullet using your note as the evidence. They are
+  marked *Confirmed by you*, and the numbers rule still applies: nothing invented. Stretch never
+  invents projects, results or experience; anything you type yourself is your own wording.
+  CLI: `resumefit tailor --jd ... --have "Kubernetes: deployed my side projects with Helm"`.
 
 ### The resume library: categorised, and reused when one fits
 

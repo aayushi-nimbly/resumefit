@@ -48,6 +48,8 @@ def llm_for(profile: dict, rewrite: str = "") -> FakeLLM:
         system = messages[0].content
         if system.startswith("Read the job description"):
             return json.dumps(profile)
+        if system.startswith("A resume's skills section"):
+            return json.dumps({"row": "s2"})
         return json.dumps({"text": rewrite})
 
     return FakeLLM(reply=reply)
@@ -268,3 +270,39 @@ def test_bullet_rewrite_end_to_end(
     done = finish(loaded, prepared, edits, base, tmp_path / "library", tmp_path / "out")
     assert "Pytest" in done.entry.resume_text
     assert done.entry.edits[0]["requirements"] == ["Pytest"]
+
+
+def test_fundamentals_are_implied_by_production_work(loaded: Store):
+    from resumefit.requirements import fundamentals
+
+    data = loaded.require_experience()
+    data.pull_requests = data.pull_requests * 3  # enough merged PRs for "implied"
+    coverage, reason = fundamentals(data, "Code reviews")
+    assert coverage == "strong" and "code review" in reason
+    coverage, reason = fundamentals(data, "OOP and design patterns")
+    assert coverage == "partial" and reason.startswith("Implied")
+    assert fundamentals(data, "Kubernetes") is None
+
+
+def test_skill_labels_and_kinds(base: Path):
+    from resumefit.planner import _kind_row, skill_label
+    from resumefit.requirements import YEARS
+
+    assert skill_label("experience doing code reviews") == "Code Reviews"
+    assert skill_label("Strong knowledge of design patterns") == "Design Patterns"
+    assert skill_label("OOP") == "OOP"
+    rows = Resume.open(base, [FONTS]).layout.skills
+    assert _kind_row("PostgreSQL", rows).label == "Databases"
+    assert _kind_row("Kubernetes", rows) is None  # no cloud row in the fixture: never forced
+    assert YEARS.search("3+ years of backend development")
+    assert YEARS.search("2-4 yrs experience")
+    assert not YEARS.search("Python 3")
+
+
+def test_years_are_not_requirements():
+    profile = {
+        **PROFILE,
+        "required": [*PROFILE["required"], {"name": "3+ years of backend work", "type": "concept"}],
+    }
+    names = [r.name for r in extract_profile(llm_for(profile), JD_TEXT).requirements]
+    assert "3+ years of backend work" not in names

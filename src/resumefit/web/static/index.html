@@ -25,8 +25,15 @@
       <label for="jd" class="label">Job description</label>
       <textarea id="jd" rows="9" placeholder="Paste the job description, or a link to the posting (Greenhouse, Lever, Workday, company careers pages…)"></textarea>
       <div class="row">
-        <label class="check"><input type="checkbox" id="fresh"> Make a new one even if a saved resume fits</label>
-        <button id="analyse" class="primary">Analyse job</button>
+        <div class="mode" role="radiogroup" aria-label="Mode">
+          <button class="seg active" data-mode="realistic" role="radio" aria-checked="true">Realistic</button>
+          <button class="seg" data-mode="stretch" role="radio" aria-checked="false">Stretch</button>
+          <span id="mode-help" class="muted small"></span>
+        </div>
+        <div class="row-right">
+          <label class="check"><input type="checkbox" id="fresh"> Make a new one even if a saved resume fits</label>
+          <button id="analyse" class="primary">Analyse job</button>
+        </div>
       </div>
       <div id="tailor-error" class="error" hidden></div>
       <div id="tailor-loading" class="loading" hidden>
@@ -55,14 +62,23 @@
           <div id="notes"></div>
         </div>
       </div>
+      <div id="stretch-card" class="card stretch" hidden></div>
       <div id="plan-card" class="card" hidden>
         <div class="plan-head">
-          <h3>Proposed changes</h3>
+          <h3>Changes <span class="muted small">edit any text before saving · **double asterisks** make bold</span></h3>
           <span id="budget" class="muted small"></span>
         </div>
         <div id="edits"></div>
+        <div class="add-line">
+          <select id="add-line" aria-label="Edit another line"><option value="">+ Edit another line…</option></select>
+        </div>
+        <div id="preview-area" hidden>
+          <h3>Preview <span class="muted small">changed lines highlighted (only in the preview)</span></h3>
+          <img id="draft" class="page" alt="Preview of your edited resume">
+        </div>
         <div class="row end">
-          <button id="create" class="primary">Create resume</button>
+          <button id="preview" class="secondary">Preview</button>
+          <button id="create" class="primary">Save &amp; download</button>
         </div>
       </div>
       <div id="created-card"></div>

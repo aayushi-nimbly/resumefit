@@ -32,8 +32,10 @@ from resumefit.resume.markup import plain
 from resumefit.resume.writer import Edit
 from resumefit.retrieval import SearchFilters, search
 from resumefit.store import Store
+from resumefit.vocabulary import normalise
 
 MAX_EDIT_SHARE = 0.3
+STRETCH_EDIT_SHARE = 0.5  # stretch mode may reword more of the resume
 MAX_SKILL_ROW_EDITS = 2
 MIN_KNOWN_WORDS = 0.75  # share of a rewrite's words found in the bullet or its evidence
 MIN_KEPT_WORDS = 0.6  # share of the original bullet's key words a rewrite must keep
@@ -54,6 +56,7 @@ class ProposedEdit:
     requirements: list[str]
     project_id: str
     evidence: list[str]  # chunk titles, for the review screen
+    source: str = "evidence"  # "evidence" (backed by data) | "confirmed" (you said you have it)
 
 
 @dataclass
@@ -64,6 +67,9 @@ class Plan:
     unplaced: list[str] = field(default_factory=list)  # backed, but no bullet to host it
     rejected: list[tuple[str, str]] = field(default_factory=list)  # (bullet id, why)
     budget: int = 0
+    mode: str = "realistic"
+    confirmed: list[str] = field(default_factory=list)  # skills you confirmed (stretch mode)
+    why_unplaced: dict[str, str] = field(default_factory=dict)  # requirement -> why not added
 
 
 # ---------- bullets and their projects ----------
@@ -196,7 +202,12 @@ def _stem(word: str) -> str:
 
 
 def honesty_problems(
-    before: str, after: str, evidence: str, data: ExperienceFile, project_id: str
+    before: str,
+    after: str,
+    evidence: str,
+    data: ExperienceFile,
+    project_id: str,
+    allowed: frozenset[str] = frozenset(),
 ) -> list[str]:
     """Why a rewrite claims more than the bullet and its evidence support (empty if fine)."""
     problems = []
@@ -226,7 +237,7 @@ def honesty_problems(
     for skill in data.skills:
         names = [skill.name, *skill.aliases]
         if shows(after_plain, set(names)) and not shows(before_plain, set(names)):
-            if skill.name not in used:
+            if skill.name not in used and not any(n.casefold() in allowed for n in names):
                 problems.append(f"claims {skill.name}, not used hands-on in this project")
 
     known = {_stem(w) for w in _content_words(before_plain + " " + evidence)}
@@ -329,11 +340,35 @@ def hands_on_skill(requirement: Requirement, data: ExperienceFile) -> tuple[str,
     return (name, projects) if projects else None
 
 
+def _row_edit(
+    resume: Resume,
+    row: SkillLine,
+    values: list[str],
+    label: str,
+    asked: list[set[str]],
+) -> list[str] | None:
+    """The row's values with `label` added: appended, or swapped for the last item this JD
+    doesn't ask for when there is no room. None when neither fits the row's lines."""
+    if any(v.casefold() == label.casefold() for v in values):
+        return None
+    options = [values + [label]]
+    for i in range(len(values) - 1, -1, -1):
+        if not any(shows(values[i], terms) for terms in asked):
+            options.append(values[:i] + values[i + 1 :] + [label])
+            break
+    block = row.as_bullet()
+    for option in options:
+        if resume.check(Edit(block, ", ".join(option))) is None:
+            return option
+    return None
+
+
 def _skill_row_edits(
     resume: Resume,
     profile: JobProfile,
     requirements: list[Requirement],
     data: ExperienceFile,
+    changed: dict[str, list[str]],
 ) -> tuple[list[ProposedEdit], list[str]]:
     """Add skills the JD asks for (and the engineer used) to fitting skills rows."""
     rows = {k.id: k for k in resume.layout.skills}
@@ -342,7 +377,6 @@ def _skill_row_edits(
     asked = [requirement_terms(r, data) for r in profile.requirements]
     edits: list[ProposedEdit] = []
     unplaced: list[str] = []
-    changed: dict[str, list[str]] = {}  # row id -> its values after earlier edits
     for requirement in requirements:
         skill = hands_on_skill(requirement, data)
         if skill is None or len(edits) >= MAX_SKILL_ROW_EDITS:
@@ -350,30 +384,328 @@ def _skill_row_edits(
             continue
         name, projects = skill
         label = requirement.name if requirement.name.casefold() != name.casefold() else name
-        row = best_row(name, list(rows.values()), data)
+        row = best_row(name, list(rows.values()), data) or _kind_row(name, list(rows.values()))
         if row is None or row.id in changed or resume.editable_styles(row.as_bullet()):
             unplaced.append(requirement.name)
             continue
-        block = row.as_bullet()
-        before = ", ".join(row.values)
-        options = [row.values + [label]]
-        # No room: replace the last item this JD doesn't ask for.
-        for i in range(len(row.values) - 1, -1, -1):
-            if not any(shows(row.values[i], terms) for terms in asked):
-                options.append(row.values[:i] + row.values[i + 1 :] + [label])
-                break
-        for values in options:
-            after = ", ".join(values)
-            if resume.check(Edit(block, after)) is None:
-                why = f"{name}: used in {len(projects)} project(s), e.g. {projects[0]}"
-                edits.append(
-                    ProposedEdit(block, before, after, [requirement.name], "skills", [why])
-                )
-                changed[row.id] = values
-                break
-        else:
+        values = _row_edit(resume, row, row.values, label, asked)
+        if values is None:
             unplaced.append(requirement.name)
+            continue
+        why = f"{name}: used in {len(projects)} project(s), e.g. {projects[0]}"
+        edits.append(
+            ProposedEdit(
+                row.as_bullet(),
+                ", ".join(row.values),
+                ", ".join(values),
+                [requirement.name],
+                "skills",
+                [why],
+            )
+        )
+        changed[row.id] = values
     return edits, unplaced
+
+
+# ---------- stretch mode: skills you confirm you have ----------
+
+
+@dataclass
+class Confirmed:
+    """A skill the JD asks for that you say you have, though your data doesn't show it."""
+
+    name: str
+    note: str = ""  # where you used it, in your words
+    bullet_id: str | None = None  # a bullet to mention it in (optional)
+
+
+# Which kind of skills row a skill belongs in, when the experience data doesn't say: the kind's
+# words are matched against row labels ("Cloud & DevOps", "Frontend", "Databases", ...).
+SKILL_KINDS: list[tuple[set[str], set[str]]] = [
+    (
+        {"cloud", "devops", "infrastructure", "infra", "platform", "ops", "deployment"},
+        {
+            "kubernetes",
+            "k8s",
+            "helm",
+            "terraform",
+            "docker",
+            "aws",
+            "gcp",
+            "azure",
+            "ci/cd",
+            "jenkins",
+            "ansible",
+            "serverless",
+            "lambda",
+            "openshift",
+            "argo cd",
+            "pulumi",
+            "linux",
+            "nginx",
+            "prometheus",
+            "grafana",
+            "datadog",
+            "github actions",
+            "gitlab ci",
+        },
+    ),
+    (
+        {"frontend", "front-end", "web", "ui", "client"},
+        {
+            "react",
+            "redux",
+            "vue",
+            "angular",
+            "next.js",
+            "nextjs",
+            "svelte",
+            "html",
+            "css",
+            "tailwind",
+            "webpack",
+            "vite",
+            "jquery",
+            "react native",
+        },
+    ),
+    (
+        {"database", "databases", "data", "storage", "db"},
+        {
+            "postgresql",
+            "postgres",
+            "mysql",
+            "mongodb",
+            "redis",
+            "sql",
+            "nosql",
+            "dynamodb",
+            "cassandra",
+            "elasticsearch",
+            "opensearch",
+            "sqlite",
+            "oracle",
+            "snowflake",
+            "bigquery",
+            "kafka",
+        },
+    ),
+    (
+        {"backend", "back-end", "api", "apis", "framework", "frameworks", "server"},
+        {
+            "graphql",
+            "grpc",
+            "rest",
+            "django",
+            "flask",
+            "fastapi",
+            "express",
+            "spring",
+            "spring boot",
+            "node.js",
+            "nestjs",
+            "rails",
+            "laravel",
+            ".net",
+            "microservices",
+            "rabbitmq",
+            "celery",
+        },
+    ),
+    (
+        {"language", "languages", "programming"},
+        {
+            "python",
+            "java",
+            "go",
+            "golang",
+            "rust",
+            "c++",
+            "c#",
+            "typescript",
+            "javascript",
+            "kotlin",
+            "swift",
+            "ruby",
+            "php",
+            "scala",
+        },
+    ),
+    (
+        {
+            "tool",
+            "tools",
+            "practice",
+            "practices",
+            "concept",
+            "concepts",
+            "methodologies",
+            "other",
+            "engineering",
+        },
+        {
+            "git",
+            "code review",
+            "code reviews",
+            "oop",
+            "object-oriented programming",
+            "design patterns",
+            "agile",
+            "scrum",
+            "tdd",
+            "unit testing",
+            "data structures",
+            "algorithms",
+            "system design",
+            "jira",
+            "postman",
+            "solid",
+        },
+    ),
+]
+
+ROW_PROMPT = """\
+A resume's skills section has the rows below (id: label: items). Choose the row where the \
+skill fits best, based on the label and the items already in it. Answer "none" only when the \
+skill clearly does not belong in any row. Return JSON: {"row": "<one of the ids, or none>"}"""
+
+
+_LEAD_IN = re.compile(
+    r"^(?:(?:strong|solid|good|deep|hands-on|working|proven)\s+)?"
+    r"(?:(?:experience|knowledge|familiarity|proficiency|understanding|expertise)"
+    r"\s+(?:doing|with|in|of|using)?\s*)?",
+    re.IGNORECASE,
+)
+
+
+def skill_label(name: str) -> str:
+    """How a JD requirement reads in a skills row: "experience doing code reviews" ->
+    "Code Reviews". Names with capitals ("OOP", "PostgreSQL") are kept as they are."""
+    label = _LEAD_IN.sub("", name.strip()).strip() or name.strip()
+    if label == label.lower():
+        label = " ".join(w if len(w) <= 2 else w.capitalize() for w in label.split())
+    return label
+
+
+def _kind_row(name: str, rows: list[SkillLine]) -> SkillLine | None:
+    key = name.casefold().strip()
+    for kind_words, skills in SKILL_KINDS:
+        if key in skills or normalise(key) in skills:
+            for row in rows:
+                if _label_words(row.label) & {w.rstrip("s") for w in kind_words}:
+                    return row
+    return None
+
+
+def _row_for(
+    llm: LLMProvider, name: str, rows: list[SkillLine], data: ExperienceFile
+) -> SkillLine | None:
+    """Your data's category first, then known kinds of skills, then the model."""
+    row = best_row(name, rows, data) or _kind_row(name, rows)
+    if row is not None:
+        return row
+    listing = "\n".join(f"{k.id}: {k.label}: {', '.join(k.values)}" for k in rows)
+    schema = {
+        "type": "object",
+        "properties": {"row": {"type": "string", "enum": [k.id for k in rows] + ["none"]}},
+        "required": ["row"],
+    }
+    answer = chat_json(llm, ROW_PROMPT, f"Rows:\n{listing}\n\nSkill: {name}", schema)
+    return next((k for k in rows if k.id == str(answer.get("row", "")).strip()), None)
+
+
+def _confirmed_edits(
+    llm: LLMProvider,
+    resume: Resume,
+    profile: JobProfile,
+    confirmed: list[Confirmed],
+    data: ExperienceFile,
+    plan: Plan,
+    changed: dict[str, list[str]],
+    projects_of: dict[str, str],
+) -> None:
+    rows = resume.layout.skills
+    asked = [requirement_terms(r, data) for r in profile.requirements]
+    taken = {e.bullet.id for e in plan.edits}
+    for item in confirmed:
+        placed = False
+        # 1. In a bullet you chose, using your own note as the evidence.
+        if item.bullet_id and item.bullet_id not in taken:
+            bullet = resume.bullet(item.bullet_id)
+            before = resume.markup(bullet.id)
+            evidence = [("Your note", item.note or f"I used {item.name} in this work.")]
+            evidence_text = evidence[0][1]
+            allowed = frozenset({item.name.casefold()})
+            feedback = None
+            for _ in range(FIT_RETRIES + 1):
+                after = rewrite(
+                    llm, before, [item.name], evidence, int(len(plain(before)) * 1.05), feedback
+                )
+                feedback = _problem(
+                    resume,
+                    bullet,
+                    before,
+                    after,
+                    evidence_text,
+                    data,
+                    projects_of.get(bullet.id, ""),
+                    {item.name},
+                    allowed,
+                )
+                if feedback is None:
+                    plan.edits.append(
+                        ProposedEdit(
+                            bullet,
+                            before,
+                            after,
+                            [item.name],
+                            projects_of.get(bullet.id, ""),
+                            ["Confirmed by you"],
+                            "confirmed",
+                        )
+                    )
+                    taken.add(bullet.id)
+                    placed = True
+                    break
+            else:
+                plan.rejected.append((bullet.id, f"{item.name}: {feedback}"))
+        # 2. In the skills row of its kind.
+        label = skill_label(item.name)
+        row = _row_for(llm, label, rows, data) if rows else None
+        if row is None:
+            plan.why_unplaced[item.name] = "no skills row of this kind; add it yourself below"
+        elif resume.editable_styles(row.as_bullet()):
+            plan.why_unplaced[item.name] = f"the {row.label} row's font can't be edited"
+        else:
+            current = changed.get(row.id, row.values)
+            values = _row_edit(resume, row, current, label, asked)
+            if values is None:
+                plan.why_unplaced[item.name] = f"no room in the {row.label} row"
+            else:
+                existing = next((e for e in plan.edits if e.bullet.id == row.id), None)
+                if existing is not None:
+                    existing.after = ", ".join(values)
+                    existing.requirements.append(item.name)
+                    existing.source = "confirmed"
+                else:
+                    plan.edits.append(
+                        ProposedEdit(
+                            row.as_bullet(),
+                            ", ".join(row.values),
+                            ", ".join(values),
+                            [item.name],
+                            "skills",
+                            ["Confirmed by you"],
+                            "confirmed",
+                        )
+                    )
+                changed[row.id] = values
+                placed = True
+        if placed:
+            plan.confirmed.append(item.name)
+            plan.why_unplaced.pop(item.name, None)
+        else:
+            plan.unplaced.append(item.name)
 
 
 # ---------- planning ----------
@@ -388,11 +720,12 @@ def _problem(
     data: ExperienceFile,
     project_id: str,
     terms: set[str],
+    allowed: frozenset[str] = frozenset(),
 ) -> str | None:
     """Why a rewrite can't be used (fed back to the model), or None."""
     if not after:
         return "it was empty"
-    problems = honesty_problems(before, after, evidence, data, project_id)
+    problems = honesty_problems(before, after, evidence, data, project_id, allowed)
     if problems:
         return "; ".join(problems)
     if not shows(after, terms):
@@ -411,7 +744,17 @@ def _priority(requirement: Requirement) -> tuple:
     )
 
 
-def plan_edits(store: Store, llm: LLMProvider, resume: Resume, profile: JobProfile) -> Plan:
+def plan_edits(
+    store: Store,
+    llm: LLMProvider,
+    resume: Resume,
+    profile: JobProfile,
+    *,
+    mode: str = "realistic",
+    confirmed: list[Confirmed] | None = None,
+) -> Plan:
+    """Realistic mode only uses evidence from the data. Stretch mode also uses skills you
+    confirm (`confirmed`), and may reword more of the resume."""
     data = store.require_experience()
     bullets = resume.layout.bullets
     resume_text = (
@@ -419,16 +762,21 @@ def plan_edits(store: Store, llm: LLMProvider, resume: Resume, profile: JobProfi
         + " "
         + " ".join(f"{k.label} {' '.join(k.values)}" for k in resume.layout.skills)
     )
-    plan = Plan(budget=max(1, math.floor(len(bullets) * MAX_EDIT_SHARE)))
-    plan.gaps = [r for r in profile.requirements if not r.backed]
+    share = STRETCH_EDIT_SHARE if mode == "stretch" else MAX_EDIT_SHARE
+    plan = Plan(budget=max(1, math.floor(len(bullets) * share)), mode=mode)
+    confirmed = (confirmed or []) if mode == "stretch" else []
+    confirmed_names = {c.name.casefold() for c in confirmed}
+    plan.gaps = [
+        r for r in profile.requirements if not r.backed and r.name.casefold() not in confirmed_names
+    ]
 
     targets = []
     for requirement in sorted((r for r in profile.requirements if r.backed), key=_priority):
         if shows(resume_text, requirement_terms(requirement, data)):
             plan.already_shown.append(requirement.name)
-        else:
+        elif requirement.name.casefold() not in confirmed_names:
             targets.append(requirement)
-    if not targets:
+    if not targets and not confirmed:
         return plan
 
     projects_of = bullet_projects(store, llm, resume)
@@ -478,6 +826,9 @@ def plan_edits(store: Store, llm: LLMProvider, resume: Resume, profile: JobProfi
         plan.unplaced += [r.name for r in requirements if r.name not in placed]
     # What no bullet could show may still belong in the skills section.
     leftover = [r for r in targets if r.name in plan.unplaced]
-    skill_edits, plan.unplaced = _skill_row_edits(resume, profile, leftover, data)
+    changed: dict[str, list[str]] = {}
+    skill_edits, plan.unplaced = _skill_row_edits(resume, profile, leftover, data, changed)
     plan.edits += skill_edits
+    if confirmed:
+        _confirmed_edits(llm, resume, profile, confirmed, data, plan, changed, projects_of)
     return plan

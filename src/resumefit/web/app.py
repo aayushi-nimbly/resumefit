@@ -11,7 +11,7 @@ import shutil
 import uuid
 from collections import OrderedDict
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import httpx
 import pymupdf
@@ -35,11 +35,22 @@ from resumefit.library import (
     list_entries,
 )
 from resumefit.llm import LLMUnavailableError, get_llm
+from resumefit.planner import Confirmed
 from resumefit.resume.document import Resume
 from resumefit.resume.fonts import fetch_google_font, font_dirs
 from resumefit.resume.layout import parse_layout
 from resumefit.store import Store
-from resumefit.tailor import Prepared, TailorError, finish, output_name, prepare
+from resumefit.tailor import (
+    Prepared,
+    TailorError,
+    changes_to_edits,
+    draft,
+    finish,
+    fit_problems,
+    output_name,
+    prepare,
+    replan,
+)
 
 STATIC = Path(__file__).parent / "static"
 MAX_SESSIONS = 20
@@ -49,10 +60,58 @@ PREVIEW_DPI = 110
 class TailorRequest(BaseModel):
     jd: str
     fresh: bool = False
+    mode: Literal["realistic", "stretch"] = "realistic"
 
 
-class FinishRequest(BaseModel):
-    accepted: list[int]
+class ConfirmedSkill(BaseModel):
+    name: str
+    note: str = ""
+    bullet: str | None = None
+
+
+class ReplanRequest(BaseModel):
+    mode: Literal["realistic", "stretch"] = "stretch"
+    confirmed: list[ConfirmedSkill] = []
+
+
+class Change(BaseModel):
+    id: str  # bullet or skill row id
+    text: str  # the line's final text, with **bold** markup
+
+
+class ChangesRequest(BaseModel):
+    changes: list[Change]
+
+
+def editable_blocks(resume: Resume) -> list[dict]:
+    """Every line you may edit: bullets (with their entry) and skill rows."""
+    blocks = []
+    for section in resume.layout.sections:
+        for skill in section.skills:
+            block = skill.as_bullet()
+            blocks.append(
+                {
+                    "id": skill.id,
+                    "kind": "skills",
+                    "where": f"Skills · {skill.label}",
+                    "markup": resume.markup(skill.id),
+                    "lines": block.line_count,
+                    "editable": not resume.editable_styles(block),
+                }
+            )
+        for entry in section.entries:
+            for bullet in entry.bullets:
+                blocks.append(
+                    {
+                        "id": bullet.id,
+                        "kind": "bullet",
+                        "where": f"{section.title} · {entry.title}",
+                        "markup": resume.markup(bullet.id),
+                        "lines": bullet.line_count,
+                        "editable": not resume.editable_styles(bullet),
+                    }
+                )
+    return blocks
 
 
 logger = logging.getLogger(__name__)
@@ -130,6 +189,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="ResumeFit")
     sessions: OrderedDict[str, Prepared] = OrderedDict()
     dirs = font_dirs(settings.resumefit_home)
+    drafts = settings.resumefit_home / "drafts"
+    drafts.mkdir(parents=True, exist_ok=True)
 
     def base_resume() -> Path:
         return settings.base_resume
@@ -308,30 +369,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # ---------- tailoring ----------
 
-    @app.post("/api/tailor")
-    def tailor(request: TailorRequest) -> dict:
-        try:
-            jd = load_jd(request.jd.strip())
-        except JDError as exc:
-            raise _bad_request(str(exc)) from exc
-        llm = get_llm(settings)
+    def session_json(session_id: str, prepared: Prepared) -> dict:
         with _store(settings) as store:
-            try:
-                prepared = prepare(store, llm, jd, base_resume(), dirs, fresh=request.fresh)
-            except (TailorError, LookupError) as exc:
-                raise _bad_request(str(exc)) from exc
-            except LLMUnavailableError as exc:
-                raise _bad_request(
-                    f"The model isn't reachable ({exc}). Start it with `ollama serve`.", 503
-                ) from exc
             names = {p.id: p.name for p in store.require_experience().projects}
-
-        session_id = uuid.uuid4().hex[:12]
-        sessions[session_id] = prepared
-        while len(sessions) > MAX_SESSIONS:
-            sessions.popitem(last=False)
-
-        profile = prepared.profile
+        jd, profile = prepared.jd, prepared.profile
         result: dict = {
             "id": session_id,
             "jd": {
@@ -345,6 +386,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "exact": prepared.decision.exact,
             "considered": [candidate_json(c) for c in prepared.decision.considered[:5]],
             "plan": None,
+            "blocks": [],
         }
         if profile is not None:
             result["profile"] = {
@@ -365,11 +407,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             }
         if prepared.decision.reuse is not None:
             result["reuse"] = candidate_json(prepared.decision.reuse)
+        if prepared.resume is not None:
+            result["blocks"] = editable_blocks(prepared.resume)
         if prepared.plan is not None:
             plan = prepared.plan
             result["plan"] = {
+                "mode": plan.mode,
                 "budget": plan.budget,
                 "already_shown": plan.already_shown,
+                "confirmed": plan.confirmed,
+                "why_unplaced": plan.why_unplaced,
                 "gaps": [{"name": r.name, "importance": r.importance} for r in plan.gaps],
                 "unplaced": plan.unplaced,
                 "rejected": [{"id": i, "reason": why} for i, why in plan.rejected],
@@ -377,38 +424,130 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     {
                         "index": i,
                         "id": e.bullet.id,
-                        "kind": "skills" if e.project_id == "skills" else "bullet",
+                        "kind": "skills" if e.bullet.id.startswith("s") else "bullet",
                         "before": e.before,
                         "after": e.after,
                         "requirements": e.requirements,
                         "project": names.get(e.project_id),
                         "evidence": e.evidence,
+                        "source": e.source,
                     }
                     for i, e in enumerate(plan.edits)
                 ],
             }
         return result
 
-    @app.post("/api/tailor/{session_id}/finish")
-    def finish_tailor(session_id: str, request: FinishRequest) -> dict:
+    def _session(session_id: str) -> Prepared:
         prepared = sessions.get(session_id)
-        if prepared is None or prepared.plan is None:
+        if prepared is None:
             raise _bad_request("This session expired. Analyse the job description again.", 404)
-        edits = prepared.plan.edits
-        accepted = [edits[i] for i in sorted(set(request.accepted)) if 0 <= i < len(edits)]
+        return prepared
+
+    def _model_errors(exc: Exception) -> HTTPException:
+        if isinstance(exc, LLMUnavailableError):
+            return _bad_request(
+                f"The model isn't reachable ({exc}). Start it with `ollama serve`.", 503
+            )
+        return _bad_request(str(exc))
+
+    @app.post("/api/tailor")
+    def tailor(request: TailorRequest) -> dict:
+        try:
+            jd = load_jd(request.jd.strip())
+        except JDError as exc:
+            raise _bad_request(str(exc)) from exc
+        llm = get_llm(settings)
+        with _store(settings) as store:
+            try:
+                prepared = prepare(
+                    store, llm, jd, base_resume(), dirs, fresh=request.fresh, mode=request.mode
+                )
+            except (TailorError, LookupError, LLMUnavailableError) as exc:
+                raise _model_errors(exc) from exc
+        session_id = uuid.uuid4().hex[:12]
+        sessions[session_id] = prepared
+        while len(sessions) > MAX_SESSIONS:
+            sessions.popitem(last=False)
+        return session_json(session_id, prepared)
+
+    @app.post("/api/tailor/{session_id}/replan")
+    def replan_tailor(session_id: str, request: ReplanRequest) -> dict:
+        prepared = _session(session_id)
+        confirmed = [
+            Confirmed(c.name.strip(), c.note.strip(), c.bullet or None)
+            for c in request.confirmed
+            if c.name.strip()
+        ]
+        with _store(settings) as store:
+            try:
+                replan(
+                    store,
+                    get_llm(settings),
+                    prepared,
+                    base_resume(),
+                    dirs,
+                    mode=request.mode,
+                    confirmed=confirmed,
+                )
+            except (TailorError, LookupError, LLMUnavailableError, KeyError) as exc:
+                raise _model_errors(exc) from exc
+        return session_json(session_id, prepared)
+
+    def _edits(prepared: Prepared, changes: list[Change]):
+        try:
+            return changes_to_edits(prepared, [(c.id, c.text) for c in changes])
+        except KeyError as exc:
+            raise _bad_request(exc.args[0]) from exc
+
+    @app.post("/api/tailor/{session_id}/preview")
+    def preview_tailor(session_id: str, request: ChangesRequest) -> dict:
+        prepared = _session(session_id)
+        if prepared.resume is None:
+            raise _bad_request("Nothing to preview for this job.")
+        edits = _edits(prepared, request.changes)
+        problems = fit_problems(prepared, edits)
+        if problems:
+            return {"problems": problems, "preview_url": None}
+        try:
+            draft(prepared, edits, drafts / f"{session_id}.pdf")
+        except TailorError as exc:
+            raise _bad_request(str(exc)) from exc
+        boxes = [e.bullet.bbox for e in edits]
+        (drafts / f"{session_id}.png").write_bytes(render_png(drafts / f"{session_id}.pdf", boxes))
+        return {"problems": {}, "preview_url": f"/api/tailor/{session_id}/draft.png"}
+
+    @app.get("/api/tailor/{session_id}/draft.png")
+    def draft_png(session_id: str) -> Response:
+        path = drafts / f"{session_id}.png"
+        if not path.exists():
+            raise _bad_request("No preview yet.", 404)
+        return Response(path.read_bytes(), media_type="image/png")
+
+    @app.post("/api/tailor/{session_id}/finish")
+    def finish_tailor(session_id: str, request: ChangesRequest) -> dict:
+        prepared = _session(session_id)
+        if prepared.resume is None or prepared.profile is None:
+            raise _bad_request("Nothing to create for this job.")
+        edits = _edits(prepared, request.changes)
+        problems = fit_problems(prepared, edits)
+        if problems:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "message": "Some lines no longer fit; shorten them and try again.",
+                    "errors": [f"{i}: {why}" for i, why in problems.items()],
+                },
+            )
         with _store(settings) as store:
             try:
                 done = finish(
-                    store,
-                    prepared,
-                    accepted,
-                    base_resume(),
-                    settings.library_dir,
-                    Path("out"),
+                    store, prepared, edits, base_resume(), settings.library_dir, Path("out")
                 )
             except TailorError as exc:
                 raise _bad_request(str(exc)) from exc
         sessions.pop(session_id, None)
+        for suffix in (".pdf", ".png"):
+            (drafts / f"{session_id}{suffix}").unlink(missing_ok=True)
         return {
             "entry": entry_summary(done.entry),
             "shown_before": done.shown_before,

@@ -6,8 +6,10 @@ the model, in this order (ported from WorkStory AI's interview prep):
 1. a known skill (or alias): the strongest recorded involvement;
 2. a common JD term mapped in `vocabulary.py` ("distributed systems", "message queues");
 3. an engineering category: how many projects belong to it;
-4. a named technology that is not a known skill: it must literally appear in the work;
-5. any other concept: similarity of the closest evidence (hybrid search).
+4. engineering fundamentals that sustained production work implies (code review, version
+   control, OOP, design patterns, ...), stated as implied and with the reason;
+5. a named technology that is not a known skill: it must literally appear in the work;
+6. any other concept: similarity of the closest evidence (hybrid search).
 """
 
 import json
@@ -23,6 +25,7 @@ from resumefit.store import Store
 from resumefit.vocabulary import normalise, targets_for
 
 MAX_REQUIREMENTS = 20
+YEARS = re.compile(r"\b\d+\s*\+?\s*(?:-\s*\d+\s*)?(?:years?|yrs?)\b", re.IGNORECASE)
 EVIDENCE_PROJECTS = 3
 
 # Similarity thresholds for concepts (nomic-embed-text, cosine), measured on real data in
@@ -162,6 +165,8 @@ def extract_profile(llm: LLMProvider, jd_text: str, company: str | None = None) 
             if not isinstance(item, dict):
                 continue
             name = str(item.get("name", "")).strip()
+            if YEARS.search(name):
+                continue  # "3+ years of backend development" is not a skill to show
             if name and name.casefold() not in seen:
                 seen.add(name.casefold())
                 kind = (
@@ -265,6 +270,59 @@ def _term_projects(store: Store, term: str) -> list[str]:
     return list(dict.fromkeys(ids))
 
 
+# Fundamentals every engineer with sustained production work has, but that PR text rarely names.
+# "proven" ones are part of how every merged PR is made (it was version-controlled and reviewed);
+# "implied" ones (OOP, design patterns, ...) are a reasonable inference, so only partly backed.
+PROVEN_BY_PRS = {
+    "code review": "every one of your {prs} merged PRs went through code review",
+    "code reviews": "every one of your {prs} merged PRs went through code review",
+    "peer review": "every one of your {prs} merged PRs went through code review",
+    "pull requests": "you have {prs} merged pull requests",
+    "version control": "all {prs} of your merged PRs are in Git",
+    "git": "all {prs} of your merged PRs are in Git",
+}
+IMPLIED_BY_PRS = [
+    "oop",
+    "object oriented",
+    "object-oriented",
+    "design patterns",
+    "design pattern",
+    "solid principles",
+    "solid",
+    "clean code",
+    "data structures",
+    "algorithms",
+    "debugging",
+    "problem solving",
+    "software design",
+    "software development lifecycle",
+    "sdlc",
+    "agile",
+    "scrum",
+    "code quality",
+]
+MIN_PRS_PROVEN = 10  # merged PRs needed before process skills count as proven
+MIN_PRS_IMPLIED = 50  # merged PRs (or 5 projects) needed before fundamentals count as implied
+
+
+def fundamentals(data: ExperienceFile, name: str) -> tuple[Coverage, str] | None:
+    """Coverage for an engineering fundamental, implied by the amount of production work."""
+    phrase = f" {normalise(name)} "
+    merged = sum(pr.status.value == "merged" for pr in data.pull_requests)
+
+    def says(term: str) -> bool:
+        return re.search(rf"(?<![\w]){re.escape(term)}(?![\w])", phrase) is not None
+
+    for term, why in PROVEN_BY_PRS.items():
+        if says(term) and merged >= MIN_PRS_PROVEN:
+            return Coverage.strong, "Proven by your process: " + why.format(prs=merged)
+    if any(says(term) for term in IMPLIED_BY_PRS):
+        if merged >= MIN_PRS_IMPLIED or len(data.projects) >= 5:
+            work = f"{merged} merged PRs" if merged else f"{len(data.projects)} projects"
+            return Coverage.partial, f"Implied by {work} of production code (not shown directly)"
+    return None
+
+
 def assess(store: Store, llm: LLMProvider, requirement: Requirement) -> Requirement:
     data = store.require_experience()
 
@@ -308,14 +366,20 @@ def assess(store: Store, llm: LLMProvider, requirement: Requirement) -> Requirem
         if ids:
             return decide(Coverage.partial, f"1 project in {name}", ids)
 
-    # 4. A named technology that isn't a known skill must appear literally in the work.
+    # 4. Fundamentals implied by sustained production work.
+    implied = fundamentals(data, requirement.name)
+    if implied is not None:
+        coverage, reason = implied
+        return decide(coverage, reason, [p.id for p in data.projects][:EVIDENCE_PROJECTS])
+
+    # 5. A named technology that isn't a known skill must appear literally in the work.
     if requirement.type == "technology":
         mentioned = _term_projects(store, requirement.name)
         if not mentioned:
             return decide(Coverage.none, "No evidence found in your experience", [])
         return decide(Coverage.partial, f"Mentioned in {len(mentioned)} project(s)", mentioned)
 
-    # 5. A concept: closest evidence by meaning.
+    # 6. A concept: closest evidence by meaning.
     result = search(store, llm, requirement.name, mode=SearchMode.hybrid, limit=8)
     best_similarity = max((h.vector_score or 0.0) for h in result.hits) if result.hits else 0.0
     projects = list(dict.fromkeys(h.chunk.project_id for h in result.hits if h.chunk.project_id))

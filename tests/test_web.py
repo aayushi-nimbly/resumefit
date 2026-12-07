@@ -57,13 +57,13 @@ def test_tailor_create_reuse_and_delete(client: TestClient):
     analysed = client.post("/api/tailor", json={"jd": jd}).json()
     assert analysed["profile"]["category"] == "Backend"
     assert analysed["reuse"] is None
-    indexes = [e["index"] for e in analysed["plan"]["edits"]]
-    assert indexes
+    changes = [{"id": e["id"], "text": e["after"]} for e in analysed["plan"]["edits"]]
+    assert changes
 
-    done = client.post(f"/api/tailor/{analysed['id']}/finish", json={"accepted": indexes})
+    done = client.post(f"/api/tailor/{analysed['id']}/finish", json={"changes": changes})
     assert done.status_code == 200, done.text
     entry = done.json()["entry"]
-    assert entry["category"] == "Backend" and entry["edits"] == len(indexes)
+    assert entry["category"] == "Backend" and entry["edits"] == len(changes)
 
     again = client.post("/api/tailor", json={"jd": jd}).json()
     assert again["exact"] and again["reuse"]["entry"]["id"] == entry["id"]
@@ -83,7 +83,7 @@ def test_tailor_errors_are_readable(client: TestClient):
     response = client.post("/api/tailor", json={"jd": "too short"})
     assert response.status_code == 400
     assert "paste the full text" in response.json()["detail"]
-    expired = client.post("/api/tailor/nope/finish", json={"accepted": []})
+    expired = client.post("/api/tailor/nope/finish", json={"changes": []})
     assert expired.status_code == 404
 
 
@@ -154,3 +154,57 @@ def test_scanned_pdf_upload_changes_nothing(fresh_client: TestClient, tmp_path: 
     assert response.status_code == 400
     assert "no extractable text" in response.json()["detail"]
     assert not fresh_client.get("/api/status").json()["resume"]["exists"]
+
+
+def test_edit_preview_and_save_your_own_wording(client: TestClient):
+    analysed = client.post("/api/tailor", json={"jd": JD_TEXT * 2}).json()
+    blocks = {b["id"]: b for b in analysed["blocks"]}
+    assert {"b1", "b2", "s1"} <= set(blocks)
+
+    mine = "Cut search latency by **60%** with well-chosen PostgreSQL indexes"
+    too_long = (
+        blocks["b2"]["markup"] + " and a long list of extra words that cannot fit on one line"
+    )
+    preview = client.post(
+        f"/api/tailor/{analysed['id']}/preview",
+        json={"changes": [{"id": "b2", "text": too_long}]},
+    ).json()
+    assert "b2" in preview["problems"] and preview["preview_url"] is None
+
+    preview = client.post(
+        f"/api/tailor/{analysed['id']}/preview", json={"changes": [{"id": "b2", "text": mine}]}
+    ).json()
+    assert preview["problems"] == {}
+    assert client.get(preview["preview_url"]).headers["content-type"] == "image/png"
+
+    done = client.post(
+        f"/api/tailor/{analysed['id']}/finish", json={"changes": [{"id": "b2", "text": mine}]}
+    )
+    assert done.status_code == 200, done.text
+    detail = client.get(f"/api/library/{done.json()['entry']['id']}").json()
+    assert detail["changes"] == [
+        {
+            "bullet": "b2",
+            "before": blocks["b2"]["markup"],
+            "after": mine,
+            "requirements": [],
+            "project": "",
+            "source": "edited",
+        }
+    ]
+
+
+def test_stretch_mode_adds_skills_you_confirm(client: TestClient):
+    analysed = client.post("/api/tailor", json={"jd": JD_TEXT * 2, "mode": "stretch"}).json()
+    assert analysed["plan"]["mode"] == "stretch"
+    assert "Kafka" in [g["name"] for g in analysed["plan"]["gaps"]]
+
+    replanned = client.post(
+        f"/api/tailor/{analysed['id']}/replan",
+        json={"mode": "stretch", "confirmed": [{"name": "Kafka", "note": "side project"}]},
+    ).json()
+    plan = replanned["plan"]
+    assert "Kafka" in plan["confirmed"]
+    assert "Kafka" not in [g["name"] for g in plan["gaps"]]
+    kafka = next(e for e in plan["edits"] if "Kafka" in e["requirements"])
+    assert kafka["source"] == "confirmed" and kafka["after"].endswith("Kafka")
