@@ -81,8 +81,10 @@ Re-importing is incremental: only chunks whose text changed are re-embedded.
    use hands-on, most words from the bullet or its evidence, most of the original kept, and the
    same number of lines in the PDF. Failing rewrites get a retry with the reason, then are dropped.
 5. **You review each change** (`--yes` accepts all), then the PDF is written and verified. In the
-   web UI you edit **on the resume page itself**: suggestions are already applied, and you click
-   into any bullet or skills row and type, like in a document. The page is your PDF with those
+   web UI you review **on the resume page itself**, like suggestion mode in a shared doc: each
+   suggested line is tinted on the page, with a card beside it showing old vs new, why, and
+   *Accept* / *Reject* (or accept or reject all; *Original* shows the page as it was). Accepted
+   or not, you can click into any bullet or skills row and type. The page is your PDF with those
    lines removed, and the live text is drawn over it with the same font files (matched for the
    PDF), size, colour and spacing, so it looks exactly like the result. A line turns red as soon
    as it would need an extra line. *Check PDF* renders the real file before you save.
@@ -94,7 +96,13 @@ by sustained production work, and labelled as such.
 #### Two modes
 
 - **Realistic** (default): only changes backed by your work history.
-- **Stretch:** for skills you really have that your data doesn't show. Tick “I have this” for
+- **Stretch:** tailors **every bullet linked to your work** towards the job (leading with what it
+  asks for, in its terms, keeping every number and bold key phrase word for word; a rewrite must
+  add something the job asks for or it is dropped), and adds skills you confirm.
+  A confirmed skill can also **replace a similar technology** in a bullet: FastAPI for Django
+  (same ecosystem preferred), placed in the job or project your note names. These are marked
+  *Confirmed by you · replaces Django*, and nothing is applied until you accept it.
+  For skills you really have that your data doesn't show: Tick “I have this” for
   missing requirements, optionally say where you used it, and pick a bullet to mention it in.
   Ticked skills go into the skills row of their kind (by your data, a built-in map of skill
   kinds, or the model) and into the chosen bullet using your note as the evidence. They are

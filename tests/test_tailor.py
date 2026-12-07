@@ -306,3 +306,58 @@ def test_years_are_not_requirements():
     }
     names = [r.name for r in extract_profile(llm_for(profile), JD_TEXT).requirements]
     assert "3+ years of backend work" not in names
+
+
+def test_rewrites_must_keep_key_bold_phrases(loaded: Store):
+    data = loaded.require_experience()
+    before = "Built **Smart Insights**, a live **multi-agent assistant** for operations managers"
+    after = "Built a live event-driven assistant for operations managers"
+    problems = honesty_problems(before, after, "", data, "proj-webhook-delivery")
+    assert any("Smart Insights" in p for p in problems)
+    # A confirmed swap may change the technology inside a bold phrase.
+    swapped = honesty_problems(
+        "Built **Django REST services** for partners",
+        "Built **FastAPI REST services** for partners",
+        "",
+        data,
+        "",
+        frozenset({"fastapi"}),
+        swapped="Django",
+    )
+    assert not any("key phrases" in p for p in swapped)
+
+
+def test_protected_rewrite_restores_bold_phrases():
+    from resumefit.planner import rewrite
+
+    seen = {}
+
+    def reply(messages):
+        seen["user"] = messages[1].content
+        return json.dumps({"text": "Led [K1] for partners, serving [K2]"})
+
+    out = rewrite(
+        FakeLLM(reply=reply),
+        "Built **webhook delivery** serving **2M events/day**",
+        ["Python"],
+        [],
+        200,
+        protect=True,
+    )
+    assert "**" not in seen["user"]  # the model never saw the phrases
+    assert out == "Led **webhook delivery** for partners, serving **2M events/day**"
+
+
+def test_swaps_prefer_the_same_ecosystem_and_follow_your_note(loaded: Store, tmp_path: Path):
+    from resumefit.planner import _ecosystem, note_bullets, technologies
+
+    assert _ecosystem("FastAPI") == _ecosystem("Django") == "python"
+    assert _ecosystem("Express") == "node"
+    data = loaded.require_experience()
+    assert technologies("Built Node.js/Express and Django REST services", data) >= {
+        "Node.js",
+        "Django",
+    }
+    resume = Resume.open(build_resume(tmp_path / "r.pdf"), [FONTS])
+    assert note_bullets("", resume) is None
+    assert [b.id for b in note_bullets("at Acme Logistics", resume)] == ["b1", "b2", "b3"]

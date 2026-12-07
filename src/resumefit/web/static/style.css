@@ -277,6 +277,37 @@ textarea:focus { outline: 2px solid var(--accent-soft); border-color: var(--acce
 .edited-item { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; font-size: 12.5px; }
 .edited-item .warn { color: var(--error); }
 
+.doc-row { display: flex; gap: 18px; align-items: flex-start; }
+.margin { position: relative; width: 300px; flex: none; }
+.change-card {
+  position: absolute; left: 0; width: 100%; background: var(--card); border: 1px solid var(--line);
+  border-left: 3px solid var(--strong); border-radius: 8px; padding: 10px 12px; font-size: 12.5px;
+  box-shadow: var(--shadow); transition: top .15s ease;
+}
+.change-card.confirmed { border-left-color: var(--partial); }
+.change-card.accepted { border-left-color: var(--accent); opacity: .75; }
+.change-card.rejected { border-left-color: var(--none); opacity: .6; }
+.change-card.hot { box-shadow: 0 0 0 2px var(--accent); opacity: 1; }
+.change-card .head { display: flex; justify-content: space-between; gap: 6px; align-items: center; margin-bottom: 6px; }
+.change-card .why { color: var(--muted); margin: 4px 0 6px; }
+.change-card .cmp { line-height: 1.45; }
+.change-card .cmp del { background: var(--del); color: var(--del-text); text-decoration: line-through; border-radius: 3px; padding: 0 2px; }
+.change-card .cmp ins { background: var(--add); color: var(--add-text); text-decoration: none; border-radius: 3px; padding: 0 2px; }
+.change-card .btns { display: flex; gap: 6px; margin-top: 8px; }
+.change-card .btns button { flex: 1; padding: 5px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; }
+.accept { background: var(--strong); color: #fff; border: 0; }
+.reject { background: none; color: var(--text); border: 1px solid var(--line); }
+.undo { background: none; border: 0; color: var(--accent); padding: 0; font-size: 12px; cursor: pointer; }
+.line.pending { background: rgba(31, 157, 85, .16); }
+.line.pending.confirmed { background: rgba(214, 138, 0, .18); }
+.line.hot { box-shadow: 0 0 0 2px rgba(59, 91, 219, .7); }
+.doc.view-original .line { background: none !important; box-shadow: none !important; cursor: default; }
+.small-btn { padding: 5px 10px; font-size: 12.5px; }
+.view-mode .seg { padding: 5px 10px; font-size: 12.5px; }
+.editor-foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 14px; }
+.editor-foot .side-actions { min-width: 320px; }
+#edit-summary .warn { color: var(--partial); }
+
 @media (max-width: 1100px) {
   .editor-layout { grid-template-columns: 1fr; }
   .side { position: static; }

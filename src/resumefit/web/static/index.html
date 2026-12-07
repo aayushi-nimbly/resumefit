@@ -66,31 +66,27 @@
       <div id="plan-card" class="card editor-card" hidden>
         <div class="editor-head">
           <div>
-            <h3>Your resume <span class="muted small">click any bullet or skills line to edit it</span></h3>
+            <h3>Your resume <span class="muted small">review the suggested changes, then edit anything</span></h3>
             <div class="muted small" id="budget"></div>
           </div>
           <div class="toolbar">
+            <span id="review-count" class="muted small"></span>
+            <button class="secondary small-btn" id="accept-all">Accept all</button>
+            <button class="secondary small-btn" id="reject-all">Reject all</button>
+            <div class="mode view-mode" role="radiogroup" aria-label="View">
+              <button class="seg active" data-view="changes">Suggestions</button>
+              <button class="seg" data-view="original">Original</button>
+            </div>
             <button class="tool" id="tool-bold" title="Bold (⌘B / Ctrl+B)"><b>B</b></button>
-            <label class="check small"><input type="checkbox" id="show-changes" checked> Highlight changes</label>
           </div>
         </div>
-        <div class="editor-layout">
-          <div id="doc" class="doc" aria-label="Resume editor"></div>
-          <aside class="side">
-            <div class="side-box">
-              <h4>Suggested changes</h4>
-              <div id="suggestions"></div>
-            </div>
-            <div class="side-box">
-              <h4>Your edits</h4>
-              <div id="edit-summary" class="muted small">None yet.</div>
-            </div>
-            <div class="side-actions">
-              <button id="preview" class="secondary">Check PDF</button>
-              <button id="create" class="primary">Save &amp; download</button>
-            </div>
-            <p class="muted small">Lines must keep their length: red means the text needs an extra line, amber means it leaves a line empty.</p>
-          </aside>
+        <div id="doc" class="doc" aria-label="Resume editor"></div>
+        <div class="editor-foot">
+          <div id="edit-summary" class="muted small"></div>
+          <div class="side-actions">
+            <button id="preview" class="secondary">Check PDF</button>
+            <button id="create" class="primary">Save &amp; download</button>
+          </div>
         </div>
       </div>
       <div id="created-card"></div>

@@ -432,6 +432,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "project": names.get(e.project_id),
                         "evidence": e.evidence,
                         "source": e.source,
+                        "replaces": e.replaces,
                     }
                     for i, e in enumerate(plan.edits)
                 ],

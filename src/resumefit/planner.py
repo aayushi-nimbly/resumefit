@@ -35,10 +35,11 @@ from resumefit.store import Store
 from resumefit.vocabulary import normalise
 
 MAX_EDIT_SHARE = 0.3
-STRETCH_EDIT_SHARE = 0.5  # stretch mode may reword more of the resume
+STRETCH_EDIT_SHARE = 1.0  # stretch mode may tailor every bullet linked to your work
 MAX_SKILL_ROW_EDITS = 2
 MIN_KNOWN_WORDS = 0.75  # share of a rewrite's words found in the bullet or its evidence
 MIN_KEPT_WORDS = 0.6  # share of the original bullet's key words a rewrite must keep
+MIN_KEPT_EMPHASIS = 0.8  # tailoring a bullet that already fits keeps even more of it
 EVIDENCE_CHUNKS = 4
 FIT_RETRIES = 2
 
@@ -57,6 +58,7 @@ class ProposedEdit:
     project_id: str
     evidence: list[str]  # chunk titles, for the review screen
     source: str = "evidence"  # "evidence" (backed by data) | "confirmed" (you said you have it)
+    replaces: str | None = None  # a technology the change swaps out (confirmed swaps only)
 
 
 @dataclass
@@ -201,6 +203,10 @@ def _stem(word: str) -> str:
     return re.sub(r"(ing|ed|es|s)$", "", word)
 
 
+def _bold_phrases(markup: str) -> list[str]:
+    return [m.strip() for m in re.findall(r"\*\*(.+?)\*\*", markup) if m.strip()]
+
+
 def honesty_problems(
     before: str,
     after: str,
@@ -208,6 +214,9 @@ def honesty_problems(
     data: ExperienceFile,
     project_id: str,
     allowed: frozenset[str] = frozenset(),
+    *,
+    min_kept: float | None = None,
+    swapped: str | None = None,
 ) -> list[str]:
     """Why a rewrite claims more than the bullet and its evidence support (empty if fine)."""
     problems = []
@@ -220,9 +229,20 @@ def honesty_problems(
     if dropped:
         problems.append(f"it dropped the original numbers: {', '.join(sorted(dropped))}")
 
+    # The bold phrases are the bullet's key facts ("Smart Insights", "~410M requests/month"):
+    # every one must survive, except where a confirmed swap replaces a technology in it.
+    lost = [
+        phrase
+        for phrase in _bold_phrases(before)
+        if phrase.casefold() not in after_plain.casefold()
+        and not (swapped and swapped.casefold() in phrase.casefold())
+    ]
+    if lost:
+        problems.append(f"it dropped key phrases: {'; '.join(lost)} (keep them word for word)")
+
     original = {_stem(w) for w in _content_words(before_plain)}
     kept = original & {_stem(w) for w in _content_words(after_plain)}
-    if original and len(kept) / len(original) < MIN_KEPT_WORDS:
+    if original and len(kept) / len(original) < (min_kept or MIN_KEPT_WORDS):
         problems.append(
             f"it kept only {len(kept)} of {len(original)} key words of the original; keep the "
             "original achievement and only reword part of it"
@@ -266,6 +286,26 @@ needed to show the skill (often a few words).
 - Mark the 1-3 most important phrases in bold with **double asterisks**, like the original.
 Return JSON: {{"text": "<the new bullet>"}}"""
 
+EMPHASIS_PROMPT = """\
+You tailor one resume bullet to a job. The job cares about: {focus}. Rules:
+- Keep the same achievement, every number and most of the wording. Keep every phrase in \
+**double asterisks** word for word.
+- Lead with what this job cares about, and use the job's terms for things the bullet or the \
+evidence already describe (e.g. "event-driven" for queue-based processing).
+- Never add a technology, number or result that is not in the bullet or the evidence.
+- At most {max_chars} characters of plain text; starts with a past-tense verb; no final period.
+- Mark the 1-3 most important phrases in bold with **double asterisks**.
+Return JSON: {{"text": "<the new bullet>"}}"""
+
+SWAP_PROMPT = """\
+You edit one resume bullet. The candidate confirms they used {skill} in this work{note}. \
+Mention {skill} in the bullet{replace}. Rules:
+- Keep the same achievement, every number and most of the wording.
+- Never add any other technology, number or result.
+- At most {max_chars} characters of plain text; starts with a past-tense verb; no final period.
+- Keep every phrase in **double asterisks** word for word, except the technology you replace.
+Return JSON: {{"text": "<the new bullet>"}}"""
+
 REWRITE_SCHEMA = {
     "type": "object",
     "properties": {"text": {"type": "string"}},
@@ -280,7 +320,23 @@ def rewrite(
     evidence: list[tuple[str, str]],
     max_chars: int,
     feedback: str | None = None,
+    *,
+    prompt: str | None = None,
+    prompt_args: dict | None = None,
+    protect: bool = False,
 ) -> str:
+    """One rewrite from the model. With `protect`, the bold phrases (the bullet's key facts) are
+    replaced by placeholders the model must keep, and put back afterwards, so they survive
+    word for word even with small models."""
+    keep: dict[str, str] = {}
+    if protect:
+
+        def hold(match: re.Match) -> str:
+            token = f"[K{len(keep) + 1}]"
+            keep[token] = match.group(0)
+            return token
+
+        before = re.sub(r"\*\*.+?\*\*", hold, before)
     evidence_text = "\n\n".join(f"[{title}]\n{text}" for title, text in evidence)
     user = (
         f"Job asks for: {', '.join(requirements)}\n\n"
@@ -289,8 +345,16 @@ def rewrite(
     )
     if feedback:
         user += f"\n\nYour previous attempt was rejected: {feedback}. Try again."
-    data = chat_json(llm, REWRITE_PROMPT.format(max_chars=max_chars), user, REWRITE_SCHEMA)
+    system = (prompt or REWRITE_PROMPT).format(max_chars=max_chars, **(prompt_args or {}))
+    if keep:
+        system += (
+            f"\nThe bullet contains placeholders {', '.join(keep)}: each stands for a key phrase. "
+            "Keep every placeholder exactly once, unchanged."
+        )
+    data = chat_json(llm, system, user, REWRITE_SCHEMA)
     text = str(data.get("text", "")).strip().strip('"').rstrip(".")
+    for token, phrase in keep.items():
+        text = text.replace(f"**{token}**", phrase).replace(token, phrase)
     return re.sub(r"^[•\-*]\s+", "", text)
 
 
@@ -614,6 +678,247 @@ def _row_for(
     return next((k for k in rows if k.id == str(answer.get("row", "")).strip()), None)
 
 
+def kind_of(name: str, data: ExperienceFile) -> str | None:
+    """The kind of a technology: its category in your data, or a known kind of skill."""
+    key = name.casefold()
+    for skill in data.skills:
+        forms = {skill.name.casefold(), *(a.casefold() for a in skill.aliases)}
+        forms |= {f.casefold() for f in short_forms(skill.name)}
+        if key in forms:
+            return f"data:{skill.category}"
+    for i, (_, skills) in enumerate(SKILL_KINDS):
+        if key in skills:
+            return f"kind:{i}"
+    return None
+
+
+def _kind_index(name: str) -> int | None:
+    key = name.casefold()
+    return next((i for i, (_, skills) in enumerate(SKILL_KINDS) if key in skills), None)
+
+
+_SIDE_PROJECT = re.compile(r"\b(side|personal|hobby|own|open[- ]source)\b", re.IGNORECASE)
+
+
+def note_bullets(note: str, resume: Resume) -> list[Bullet] | None:
+    """The bullets your note points at: a job or project named in it, or your projects for a
+    side project. None when the note names nothing on the resume."""
+    if not note.strip():
+        return None
+    words = {w for w in re.findall(r"[a-z0-9]{3,}", note.lower())} - STOP
+    picked: list[Bullet] = []
+    for section in resume.layout.sections:
+        for entry in section.entries:
+            title = re.split(r"[|,(]", entry.title)[0].lower()
+            if words & set(re.findall(r"[a-z0-9]{3,}", title)):
+                picked += entry.bullets
+    if picked:
+        return picked
+    if _SIDE_PROJECT.search(note):
+        projects = resume.layout.section("project")
+        if projects is not None:
+            return projects.bullets
+    return None
+
+
+def technologies(text: str, data: ExperienceFile) -> set[str]:
+    """Technologies a bullet names (as written)."""
+    plain_text = plain(text)
+    names = {s.name for s in data.skills} | {w for _, ws in SKILL_KINDS for w in ws}
+    found = set()
+    for name in names:
+        if len(name) > 2 and shows(plain_text, {name}):
+            found.add(_display_name(name, plain_text))
+    # "Django REST" also contains "Django": keep the longest names only.
+    return {f for f in found if not any(f != g and f.casefold() in g.casefold() for g in found)}
+
+
+def swap_host(
+    skill: str, resume: Resume, data: ExperienceFile, taken: set[str], note: str = ""
+) -> tuple[str, str] | None:
+    """(bullet id, technology it names) for a bullet naming a technology of the same kind as
+    `skill` (FastAPI -> a bullet that says Django), within what your note points at. None if
+    no bullet does."""
+    target = {kind_of(skill, data), _kind_index(skill)} - {None}
+    if not target:
+        return None
+    names = {s.name for s in data.skills} | {w for _, ws in SKILL_KINDS for w in ws}
+    scope = note_bullets(note, resume)
+    best: tuple[tuple, str, str] | None = None
+    for order, bullet in enumerate(scope if scope is not None else resume.layout.bullets):
+        if bullet.id in taken or resume.editable_styles(bullet):
+            continue
+        text = bullet.text
+        if shows(text, {skill}):
+            continue  # already there
+        for name in names:
+            if name.casefold() == skill.casefold() or not shows(text, {name}):
+                continue
+            if {kind_of(name, data), _kind_index(name)} & target:
+                # Prefer the same ecosystem (FastAPI replaces Django, not Express), then the
+                # earliest bullet.
+                rank = (_ecosystem(name) != _ecosystem(skill), order, -len(name))
+                if best is None or rank < best[0]:
+                    best = (rank, bullet.id, _display_name(name, text))
+    return (best[1], best[2]) if best else None
+
+
+ECOSYSTEMS = {
+    "python": {
+        "python",
+        "django",
+        "django rest framework",
+        "flask",
+        "fastapi",
+        "sqlalchemy",
+        "celery",
+        "pytest",
+        "pandas",
+        "alembic",
+    },
+    "node": {
+        "node.js",
+        "express",
+        "nestjs",
+        "typescript",
+        "javascript",
+        "jest",
+        "mongoose",
+        "next.js",
+    },
+    "java": {"java", "spring", "spring boot", "hibernate", "kotlin", "junit"},
+    "dotnet": {".net", "c#", "asp.net"},
+    "ruby": {"ruby", "rails"},
+    "php": {"php", "laravel"},
+    "go": {"go", "golang", "gin"},
+}
+
+
+def _ecosystem(name: str) -> str | None:
+    key = name.casefold()
+    return next((eco for eco, members in ECOSYSTEMS.items() if key in members), None)
+
+
+def _display_name(name: str, text: str) -> str:
+    """The technology as the bullet writes it ("Django", not "django")."""
+    match = re.search(rf"(?<![\w]){re.escape(name)}(?![\w])", text, re.IGNORECASE)
+    return match.group(0) if match else name
+
+
+def _rewrite_bullet(
+    llm: LLMProvider,
+    resume: Resume,
+    bullet: Bullet,
+    before: str,
+    names: list[str],
+    evidence: list[tuple[str, str]],
+    data: ExperienceFile,
+    project_id: str,
+    terms: set[str],
+    *,
+    allowed: frozenset[str] = frozenset(),
+    prompt: str | None = None,
+    prompt_args: dict | None = None,
+    min_kept: float | None = None,
+    swapped: str | None = None,
+    protect: bool = False,
+) -> tuple[str | None, str | None]:
+    """(rewrite, None) when one passes every check within the retries, else (None, why)."""
+    evidence_text = " ".join(text for _, text in evidence)
+    max_chars = int(len(plain(before)) * 1.05)
+    feedback = None
+    for _ in range(FIT_RETRIES + 1):
+        after = rewrite(
+            llm,
+            before,
+            names,
+            evidence,
+            max_chars,
+            feedback,
+            prompt=prompt,
+            prompt_args=prompt_args,
+            protect=protect,
+        )
+        feedback = _problem(
+            resume,
+            bullet,
+            before,
+            after,
+            evidence_text,
+            data,
+            project_id,
+            terms,
+            allowed,
+            min_kept=min_kept,
+            swapped=swapped,
+        )
+        if feedback is None:
+            return after, None
+    return None, feedback
+
+
+def _emphasis_edits(
+    store: Store,
+    llm: LLMProvider,
+    resume: Resume,
+    profile: JobProfile,
+    data: ExperienceFile,
+    plan: Plan,
+    projects_of: dict[str, str],
+) -> None:
+    """Stretch mode: tailor every bullet linked to your work towards what this job cares
+    about, using only that work's evidence."""
+    taken = {e.bullet.id for e in plan.edits}
+    backed = [r for r in profile.requirements if r.backed]
+    records: dict[str, str] = {}
+    for chunk in store.chunks().values():
+        if chunk.project_id:
+            records[chunk.project_id] = records.get(chunk.project_id, "") + " " + chunk.content
+    terms_of = {r.name: requirement_terms(r, data) for r in backed}
+    for bullet in resume.layout.bullets:
+        project_id = projects_of.get(bullet.id)
+        if not project_id or bullet.id in taken or len(plan.edits) >= plan.budget:
+            continue
+        # Requirements this bullet's project really shows somewhere in its record.
+        record = records.get(project_id, "")
+        relevant = [
+            r
+            for r in backed
+            if project_id in r.evidence_projects or shows(record, terms_of[r.name])
+        ][:4]
+        # Only what this bullet doesn't show yet: there is something to gain.
+        before_text = bullet.text
+        relevant = [r for r in relevant if not shows(before_text, terms_of[r.name])]
+        if not relevant:
+            continue
+        names = [r.name for r in relevant]
+        evidence: list[tuple[str, str]] = []
+        for name in names[:2]:
+            evidence += [e for e in evidence_for(store, llm, name, project_id) if e not in evidence]
+        before = resume.markup(bullet.id)
+        terms = set().union(*(requirement_terms(r, data) for r in relevant))
+        after, _ = _rewrite_bullet(
+            llm,
+            resume,
+            bullet,
+            before,
+            names,
+            evidence,
+            data,
+            project_id,
+            terms,
+            prompt=EMPHASIS_PROMPT,
+            prompt_args={"focus": ", ".join(names)},
+            min_kept=MIN_KEPT_EMPHASIS,
+            protect=True,
+        )
+        if after is None or not any(shows(plain(after), terms_of[r.name]) for r in relevant):
+            continue  # must add something the job asks for
+        plan.edits.append(
+            ProposedEdit(bullet, before, after, names, project_id, [t for t, _ in evidence][:3])
+        )
+
+
 def _confirmed_edits(
     llm: LLMProvider,
     resume: Resume,
@@ -629,45 +934,59 @@ def _confirmed_edits(
     taken = {e.bullet.id for e in plan.edits}
     for item in confirmed:
         placed = False
-        # 1. In a bullet you chose, using your own note as the evidence.
-        if item.bullet_id and item.bullet_id not in taken:
-            bullet = resume.bullet(item.bullet_id)
+        # 1. In a bullet: the one you chose, or one naming a similar technology (a swap).
+        bullet_id, replaced = item.bullet_id, None
+        if not bullet_id:
+            host = swap_host(item.name, resume, data, taken, item.note)
+            if host is not None:
+                bullet_id, replaced = host
+        if bullet_id and bullet_id not in taken:
+            bullet = resume.bullet(bullet_id)
             before = resume.markup(bullet.id)
-            evidence = [("Your note", item.note or f"I used {item.name} in this work.")]
-            evidence_text = evidence[0][1]
-            allowed = frozenset({item.name.casefold()})
-            feedback = None
-            for _ in range(FIT_RETRIES + 1):
-                after = rewrite(
-                    llm, before, [item.name], evidence, int(len(plain(before)) * 1.05), feedback
-                )
-                feedback = _problem(
-                    resume,
-                    bullet,
-                    before,
-                    after,
-                    evidence_text,
-                    data,
-                    projects_of.get(bullet.id, ""),
-                    {item.name},
-                    allowed,
-                )
-                if feedback is None:
-                    plan.edits.append(
-                        ProposedEdit(
-                            bullet,
-                            before,
-                            after,
-                            [item.name],
-                            projects_of.get(bullet.id, ""),
-                            ["Confirmed by you"],
-                            "confirmed",
-                        )
+            note = item.note or f"I used {item.name} in this work."
+            replace = (
+                f", replacing {replaced} if it fits the sentence, otherwise alongside it"
+                if replaced
+                else ""
+            )
+            after, feedback = _rewrite_bullet(
+                llm,
+                resume,
+                bullet,
+                before,
+                [item.name],
+                [("Your note", note)],
+                data,
+                projects_of.get(bullet.id, ""),
+                {item.name},
+                allowed=frozenset({item.name.casefold()}),
+                prompt=SWAP_PROMPT,
+                prompt_args={
+                    "skill": item.name,
+                    "note": f" ({item.note})" if item.note else "",
+                    "replace": replace,
+                },
+                swapped=replaced,
+            )
+            if after is not None:
+                gone = technologies(before, data) - technologies(after, data)
+                swapped = ", ".join(sorted(gone)) or None
+                why = f"Confirmed by you · replaces {swapped}" if swapped else "Confirmed by you"
+                plan.edits.append(
+                    ProposedEdit(
+                        bullet,
+                        before,
+                        after,
+                        [item.name],
+                        projects_of.get(bullet.id, ""),
+                        [why],
+                        "confirmed",
+                        swapped,
                     )
-                    taken.add(bullet.id)
-                    placed = True
-                    break
-            else:
+                )
+                taken.add(bullet.id)
+                placed = True
+            elif item.bullet_id:
                 plan.rejected.append((bullet.id, f"{item.name}: {feedback}"))
         # 2. In the skills row of its kind.
         label = skill_label(item.name)
@@ -679,7 +998,9 @@ def _confirmed_edits(
         else:
             current = changed.get(row.id, row.values)
             values = _row_edit(resume, row, current, label, asked)
-            if values is None:
+            if any(v.casefold() == label.casefold() for v in current):
+                placed = True  # already listed in that row
+            elif values is None:
                 plan.why_unplaced[item.name] = f"no room in the {row.label} row"
             else:
                 existing = next((e for e in plan.edits if e.bullet.id == row.id), None)
@@ -721,11 +1042,16 @@ def _problem(
     project_id: str,
     terms: set[str],
     allowed: frozenset[str] = frozenset(),
+    *,
+    min_kept: float | None = None,
+    swapped: str | None = None,
 ) -> str | None:
     """Why a rewrite can't be used (fed back to the model), or None."""
     if not after:
         return "it was empty"
-    problems = honesty_problems(before, after, evidence, data, project_id, allowed)
+    problems = honesty_problems(
+        before, after, evidence, data, project_id, allowed, min_kept=min_kept, swapped=swapped
+    )
     if problems:
         return "; ".join(problems)
     if not shows(after, terms):
@@ -776,7 +1102,7 @@ def plan_edits(
             plan.already_shown.append(requirement.name)
         elif requirement.name.casefold() not in confirmed_names:
             targets.append(requirement)
-    if not targets and not confirmed:
+    if not targets and not confirmed and mode != "stretch":
         return plan
 
     projects_of = bullet_projects(store, llm, resume)
@@ -831,4 +1157,6 @@ def plan_edits(
     plan.edits += skill_edits
     if confirmed:
         _confirmed_edits(llm, resume, profile, confirmed, data, plan, changed, projects_of)
+    if mode == "stretch":
+        _emphasis_edits(store, llm, resume, profile, data, plan, projects_of)
     return plan

@@ -349,7 +349,7 @@ function renderTailor(s) {
   renderPlan(s);
 }
 
-// ---------- plan and the in-page editor ----------
+// ---------- plan and the in-page, track-changes editor ----------
 
 const SOURCE_LABEL = {
   evidence: "Backed by your work",
@@ -357,8 +357,9 @@ const SOURCE_LABEL = {
   edited: "Edited by you",
 };
 
-// The editor: the page image without its editable text, with live text laid over it.
-const editor = { lines: new Map(), model: null, scale: 1, session: null };
+// Each editable line: its original text, a suggestion (if any) and a review state:
+// "pending" (suggestion shown, not yet accepted), "accepted", "rejected" or "none".
+const editor = { lines: new Map(), model: null, scale: 1, view: "changes" };
 
 // The PDF only ever wraps at spaces; browsers also wrap after "-" or "/". Words containing
 // them are kept whole, so the editor wraps exactly like the saved PDF.
@@ -406,29 +407,37 @@ function renderPlan(s) {
   if (!plan) { card.hidden = true; return; }
   card.hidden = false;
   $("#budget").textContent = plan.mode === "stretch"
-    ? "Stretch mode · suggestions are already applied below; untick any you don't want."
-    : "Realistic mode · suggestions are already applied below and backed by your work.";
+    ? "Stretch mode: your work is tailored to this job; skills you confirmed are added or swapped in."
+    : "Realistic mode: only changes backed by your work history.";
+  setView("changes");
   loadEditor(s).catch((e) => showError($("#tailor-error"), e));
 }
 
 async function loadEditor(s) {
   const model = await api(`/api/tailor/${s.id}/editor`);
   editor.model = model;
-  editor.session = s.id;
   editor.lines.clear();
 
   // The matched font files, so the text looks exactly like the PDF's.
-  const faces = model.fonts.map((f) => {
+  await Promise.all(model.fonts.map((f) => {
     const face = new FontFace(`rf-${s.id}-${f.id}`, `url(${f.url})`);
     document.fonts.add(face);
     return face.load();
-  });
-  await Promise.all(faces);
+  }));
 
   const doc = $("#doc");
   doc.innerHTML = "";
-  const available = Math.min(doc.clientWidth - 32, 860);
-  editor.scale = available / model.pages[0].width;
+  const row = document.createElement("div");
+  row.className = "doc-row";
+  const pages = document.createElement("div");
+  pages.className = "pages";
+  const margin = document.createElement("div");
+  margin.className = "margin";
+  row.append(pages, margin);
+  doc.appendChild(row);
+
+  const available = Math.min(doc.clientWidth - 32 - 318, 820);
+  editor.scale = Math.max(available, 480) / model.pages[0].width;
   const k = editor.scale;
   const pitch = model.line_pitch * k;
   const planned = new Map((s.plan?.edits ?? []).map((e) => [e.id, e]));
@@ -439,9 +448,10 @@ async function loadEditor(s) {
     sheet.style.width = `${page.width * k}px`;
     sheet.style.height = `${page.height * k}px`;
     sheet.innerHTML = `<img src="${page.image_url}" alt="">`;
-    doc.appendChild(sheet);
+    pages.appendChild(sheet);
     return sheet;
   });
+  margin.style.height = `${pages.scrollHeight}px`;
 
   for (const block of model.blocks) {
     const el = document.createElement("div");
@@ -450,7 +460,6 @@ async function loadEditor(s) {
     el.spellcheck = true;
     el.dataset.id = block.id;
     const family = `rf-${s.id}-${block.font}`;
-    const boldFamily = `rf-${s.id}-${block.bold_font}`;
     const size = block.size * k;
     Object.assign(el.style, {
       left: `${block.x * k}px`,
@@ -461,37 +470,43 @@ async function loadEditor(s) {
       color: block.color,
       wordSpacing: `${block.word_spacing.regular * k}px`,
     });
-    el.style.setProperty("--bold-family", `"${boldFamily}"`);
+    el.style.setProperty("--bold-family", `"rf-${s.id}-${block.bold_font}"`);
     el.style.setProperty("--bold-spacing", `${block.word_spacing.bold * k}px`);
     el.style.top = `${block.baseline * k - baselineOffset(family, size, pitch)}px`;
     sheets[block.page].appendChild(el);
 
-    const plan = planned.get(block.id);
-    const line = { block, el, original: block.markup, suggested: plan?.after ?? null, plan, current: plan?.after ?? block.markup };
+    const plan = planned.get(block.id) ?? null;
+    const line = {
+      block, el, plan,
+      original: block.markup,
+      suggested: plan?.after ?? null,
+      state: plan ? "pending" : "none",
+      current: plan?.after ?? block.markup,
+    };
     editor.lines.set(block.id, line);
-    setLineText(line, line.current);
+    showLine(line);
 
     el.addEventListener("input", () => {
       line.current = domToMarkup(el);
+      if (line.state === "pending") line.state = "accepted";  // editing a suggestion accepts it
       checkLine(line);
-      renderSidebar();
+      refreshReview();
     });
     el.addEventListener("blur", () => {
-      // Re-render so newly typed hyphenated words are kept whole too.
-      if (el.innerHTML !== markupToHtml(line.current)) setLineText(line, line.current);
+      if (editor.view === "changes" && el.innerHTML !== markupToHtml(line.current)) showLine(line);
     });
-    el.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter") ev.preventDefault();  // a bullet stays one paragraph
-    });
+    el.addEventListener("keydown", (ev) => { if (ev.key === "Enter") ev.preventDefault(); });
     el.addEventListener("paste", (ev) => {
       ev.preventDefault();
       const text = (ev.clipboardData || window.clipboardData).getData("text").replace(/\s+/g, " ");
       document.execCommand("insertText", false, text);
     });
+    el.addEventListener("focus", () => hot(line, true));
+    el.addEventListener("blur", () => hot(line, false));
   }
   applyBoldStyle();
-  $("#doc").classList.toggle("show-changes", $("#show-changes").checked);
-  renderSidebar();
+  renderCards();
+  refreshReview();
 }
 
 // Bold runs use the bold font file (not synthetic bold), with its own word spacing.
@@ -518,9 +533,13 @@ function baselineOffset(family, size, lineHeight) {
   return offset;
 }
 
-function setLineText(line, markup) {
-  line.current = markup;
-  line.el.innerHTML = markupToHtml(markup);
+/** Show a line as the current view wants it (original text, or the working text). */
+function showLine(line) {
+  const original = editor.view === "original";
+  line.el.innerHTML = markupToHtml(original ? line.original : line.current);
+  line.el.contentEditable = original ? "false" : "true";
+  line.el.classList.toggle("pending", line.state === "pending");
+  line.el.classList.toggle("confirmed", line.plan?.source === "confirmed");
   checkLine(line);
 }
 
@@ -532,54 +551,98 @@ function lineCount(line) {
 function checkLine(line) {
   const used = lineCount(line);
   const allowed = line.block.lines;
-  line.el.classList.toggle("changed", line.current !== line.original);
-  line.el.classList.toggle("over", used > allowed);
-  line.el.classList.toggle("under", used < allowed);
-  line.el.title = used > allowed
+  const active = editor.view === "changes";
+  line.el.classList.toggle("over", active && used > allowed);
+  line.el.classList.toggle("under", active && used < allowed);
+  line.el.title = !active ? "" : used > allowed
     ? `Needs ${used} lines; this spot has ${allowed}. Shorten it.`
     : used < allowed ? `Fills ${used} of ${allowed} lines; add a few words or the line stays empty.` : "";
 }
 
-function renderSidebar() {
-  const suggestions = [...editor.lines.values()].filter((l) => l.plan);
-  $("#suggestions").innerHTML = suggestions.length
-    ? suggestions.map((l) => {
-        const on = l.current === l.suggested;
-        const edited = l.current !== l.suggested && l.current !== l.original;
-        const d = diffHtml(l.original, l.suggested);
-        return `<div class="sugg" data-id="${esc(l.block.id)}">
-          <label><input type="checkbox" ${on || edited ? "checked" : ""}>
-            <span><b>${l.block.kind === "skills" ? "Skills row" : "Bullet"} ${esc(l.block.id)}</b>
-            <span class="badge src-${edited ? "edited" : esc(l.plan.source)}">${edited ? SOURCE_LABEL.edited : SOURCE_LABEL[l.plan.source]}</span><br>
-            shows ${l.plan.requirements.map(esc).join(", ") || "—"}</span></label>
-          <span class="diff">${d.after}</span>
-          <button class="go">Show on page</button>
-        </div>`;
-      }).join("")
-    : `<p class="muted small">No suggestions for this job${session?.plan?.mode === "realistic" ? " backed by your data" : ""}. You can still edit any line.</p>`;
-  for (const box of $$("#suggestions .sugg")) {
-    const line = editor.lines.get(box.dataset.id);
-    $("input", box).addEventListener("change", (ev) => {
-      setLineText(line, ev.target.checked ? line.suggested : line.original);
-      renderSidebar();
-    });
-    $(".go", box).addEventListener("click", () => focusLine(line));
-  }
+function hot(line, on) {
+  line.el.classList.toggle("hot", on);
+  $(`.change-card[data-id="${CSS.escape(line.block.id)}"]`)?.classList.toggle("hot", on);
+}
 
-  const edited = [...editor.lines.values()].filter((l) => l.current !== l.original);
-  $("#edit-summary").innerHTML = edited.length
-    ? edited.map((l) => {
-        const used = lineCount(l), allowed = l.block.lines;
-        const state = used > allowed ? `<span class="warn">+${used - allowed} line</span>`
-          : used < allowed ? `<span class="warn">line left empty</span>` : "✓ fits";
-        return `<div class="edited-item"><button class="go" data-id="${esc(l.block.id)}">${esc(l.block.id)}</button><span>${state}</span></div>`;
-      }).join("")
-    : "No changes yet.";
-  for (const b of $$("#edit-summary .go")) b.addEventListener("click", () => focusLine(editor.lines.get(b.dataset.id)));
+function decide(line, state) {
+  line.state = state;
+  line.current = state === "rejected" ? line.original : state === "pending" ? line.suggested : line.current === line.original ? line.suggested : line.current;
+  showLine(line);
+  renderCards();
+  refreshReview();
+}
+
+/** Margin cards next to each suggested line, like suggestions in a shared doc. */
+function renderCards() {
+  const margin = $("#doc .margin");
+  if (!margin) return;
+  const k = editor.scale;
+  const suggestions = [...editor.lines.values()].filter((l) => l.plan);
+  margin.innerHTML = suggestions.map((l) => {
+    const d = diffHtml(l.original, l.suggested);
+    const where = l.block.kind === "skills" ? "Skills row" : "Bullet";
+    const label = l.plan.replaces ? `${SOURCE_LABEL[l.plan.source]} · replaces ${esc(l.plan.replaces)}` : SOURCE_LABEL[l.plan.source];
+    const decided = l.state === "accepted" || l.state === "rejected";
+    return `
+      <div class="change-card ${l.plan.source} ${decided ? l.state : ""}" data-id="${esc(l.block.id)}">
+        <div class="head"><b>${where} ${esc(l.block.id)}</b>
+          <span class="badge src-${esc(l.plan.source)}">${label}</span></div>
+        ${decided
+          ? `<div>${l.state === "accepted" ? "✓ Accepted" : "✗ Rejected"}${l.state === "accepted" && l.current !== l.suggested ? " and edited" : ""} · <button class="undo">Undo</button></div>`
+          : `<div class="why">Shows <b>${l.plan.requirements.map(esc).join(", ") || "—"}</b>${l.plan.evidence?.length ? ` · ${esc(l.plan.evidence[0])}` : ""}</div>
+             <div class="cmp">${d.before}</div>
+             <div class="cmp" style="margin-top:4px">${d.after}</div>
+             <div class="btns"><button class="accept">Accept</button><button class="reject">Reject</button></div>`}
+      </div>`;
+  }).join("");
+  // Place each card beside its line, pushing cards down so they never overlap.
+  let floor = 0;
+  const base = margin.getBoundingClientRect().top;
+  for (const card of $$(".change-card", margin)) {
+    const line = editor.lines.get(card.dataset.id);
+    const top = Math.max(line.el.getBoundingClientRect().top - base - 6, floor);
+    card.style.top = `${top}px`;
+    floor = top + card.offsetHeight + 8;
+    $(".accept", card)?.addEventListener("click", () => decide(line, "accepted"));
+    $(".reject", card)?.addEventListener("click", () => decide(line, "rejected"));
+    $(".undo", card)?.addEventListener("click", () => {
+      line.current = line.suggested;
+      decide(line, "pending");
+    });
+    card.addEventListener("mouseenter", () => hot(line, true));
+    card.addEventListener("mouseleave", () => hot(line, false));
+    card.addEventListener("click", (ev) => { if (ev.target.tagName !== "BUTTON") focusLine(line); });
+  }
+  margin.style.height = `${Math.max(floor, $("#doc .pages").scrollHeight)}px`;
+}
+
+function refreshReview() {
+  const lines = [...editor.lines.values()];
+  const suggested = lines.filter((l) => l.plan);
+  const pending = suggested.filter((l) => l.state === "pending").length;
+  const accepted = suggested.filter((l) => l.state === "accepted").length;
+  $("#review-count").textContent = suggested.length
+    ? `${suggested.length} suggestion${suggested.length > 1 ? "s" : ""} · ${accepted} accepted · ${pending} to review`
+    : "No suggestions — edit any line directly";
+  $("#accept-all").hidden = $("#reject-all").hidden = !pending;
+
+  const changes = currentChanges();
+  const own = lines.filter((l) => !l.plan && l.current !== l.original).length;
+  const bad = changes.filter((c) => {
+    const l = editor.lines.get(c.id);
+    return lineCount(l) !== l.block.lines;
+  }).length;
+  $("#edit-summary").innerHTML = [
+    `${changes.length} change${changes.length === 1 ? "" : "s"} will be saved`,
+    own ? `${own} edited by you` : "",
+    pending ? `<span class="warn">${pending} suggestion${pending > 1 ? "s" : ""} not reviewed (left out)</span>` : "",
+    bad ? `<span class="warn">${bad} line${bad > 1 ? "s" : ""} don't fit</span>` : "",
+  ].filter(Boolean).join(" · ");
   updateCreate();
 }
 
 function focusLine(line) {
+  if (editor.view !== "changes") setView("changes");
   line.el.scrollIntoView({ behavior: "smooth", block: "center" });
   line.el.classList.remove("flash");
   void line.el.offsetWidth;
@@ -587,17 +650,33 @@ function focusLine(line) {
   line.el.focus();
 }
 
+function setView(view) {
+  editor.view = view;
+  $$(".view-mode .seg").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
+  $("#doc").classList.toggle("view-original", view === "original");
+  for (const line of editor.lines.values()) showLine(line);
+}
+$$(".view-mode .seg").forEach((b) => b.addEventListener("click", () => setView(b.dataset.view)));
+
+$("#accept-all").addEventListener("click", () => {
+  for (const l of editor.lines.values()) if (l.state === "pending") { l.state = "accepted"; l.current = l.suggested; showLine(l); }
+  renderCards(); refreshReview();
+});
+$("#reject-all").addEventListener("click", () => {
+  for (const l of editor.lines.values()) if (l.state === "pending") { l.state = "rejected"; l.current = l.original; showLine(l); }
+  renderCards(); refreshReview();
+});
+
 $("#tool-bold").addEventListener("mousedown", (ev) => {
   ev.preventDefault();  // keep the selection in the line being edited
   document.execCommand("bold");
-  const el = document.activeElement?.closest?.(".line");
-  if (el) el.dispatchEvent(new Event("input"));
+  document.activeElement?.closest?.(".line")?.dispatchEvent(new Event("input"));
 });
-$("#show-changes").addEventListener("change", (ev) => $("#doc").classList.toggle("show-changes", ev.target.checked));
 
+/** What gets saved: accepted suggestions and your own edits; never unreviewed suggestions. */
 function currentChanges() {
   return [...editor.lines.values()]
-    .filter((l) => l.current && l.current !== l.original)
+    .filter((l) => l.state !== "pending" && l.current && l.current !== l.original)
     .map((l) => ({ id: l.block.id, text: l.current }));
 }
 
@@ -639,6 +718,8 @@ $("#preview").addEventListener("click", async () => {
   }
 });
 
+window.addEventListener("resize", () => { if (editor.model && !$("#plan-card").hidden) renderCards(); });
+
 // ---------- stretch mode ----------
 
 function renderStretch(s) {
@@ -667,20 +748,27 @@ function renderStretch(s) {
   card.innerHTML = `
     <h3>Skills you have that your data doesn't show</h3>
     <p class="muted small">Tick only what you can talk about in an interview. Ticked skills go into the matching skills row, and into a bullet if you pick one (your note is used as the evidence, so say where you used it). They're marked “Confirmed by you”.</p>
-    ${rows.length ? rows.map((c, i) => `
+    ${rows.map((c, i) => `
       <div class="have" data-name="${esc(c.name)}">
         <input type="checkbox" id="have-${i}" ${c.done || c.backed ? "checked" : ""}>
         <label for="have-${i}"><b>${esc(c.name)}</b><div class="muted small">${esc(haveStatus(c, plan))}</div></label>
         <input type="text" placeholder="Where you used it (e.g. 'side project, 2024: deployed with Helm')">
         <select>${options}</select>
-      </div>`).join("") : `<p class="muted">Nothing missing: the resume already shows everything this job asks for that we could find.</p>`}
-    ${rows.length ? `<div class="row end"><button class="primary" id="apply-stretch">Update changes</button></div>` : ""}`;
+      </div>`).join("")}
+    <div class="have own">
+      <span class="muted">＋</span>
+      <input type="text" class="own-name" placeholder="Another skill you have (e.g. FastAPI)">
+      <input type="text" placeholder="Where you used it (optional)">
+      <select>${options}</select>
+    </div>
+    <p class="muted small">A skill like FastAPI can also <b>replace</b> a similar technology in a bullet (e.g. Django). Every such change is shown for you to accept or reject.</p>
+    <div class="row end"><button class="primary" id="apply-stretch">Update changes</button></div>`;
   $("#apply-stretch")?.addEventListener("click", () => {
     const picked = $$("#stretch-card .have")
-      .filter((row) => $("input[type=checkbox]", row).checked)
+      .filter((row) => row.classList.contains("own") ? $(".own-name", row).value.trim() : $("input[type=checkbox]", row).checked)
       .map((row) => ({
-        name: row.dataset.name,
-        note: $("input[type=text]", row).value.trim(),
+        name: row.classList.contains("own") ? $(".own-name", row).value.trim() : row.dataset.name,
+        note: $$("input[type=text]", row).filter((i) => !i.classList.contains("own-name"))[0].value.trim(),
         bullet: $("select", row).value || null,
       }));
     replan(picked);
