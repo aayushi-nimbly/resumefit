@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ResumeFit</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">Resume<span>Fit</span></div>
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="tailor" role="tab">Tailor</button>
+    <button class="tab" data-tab="library" role="tab">Library</button>
+    <button class="tab" data-tab="resume" role="tab">My resume</button>
+  </nav>
+  <div id="status" class="status" aria-live="polite"></div>
+</header>
+
+<main>
+  <!-- ================= TAILOR ================= -->
+  <section id="tab-tailor" class="panel active">
+    <div class="card input-card">
+      <label for="jd" class="label">Job description</label>
+      <textarea id="jd" rows="9" placeholder="Paste the job description, or a link to the posting (Greenhouse, Lever, Workday, company careers pages…)"></textarea>
+      <div class="row">
+        <label class="check"><input type="checkbox" id="fresh"> Make a new one even if a saved resume fits</label>
+        <button id="analyse" class="primary">Analyse job</button>
+      </div>
+      <div id="tailor-error" class="error" hidden></div>
+      <div id="tailor-loading" class="loading" hidden>
+        <div class="spinner"></div>
+        <div><strong id="loading-step">Reading the job description…</strong>
+          <div class="muted">With a local model this takes about 20–40 seconds.</div></div>
+      </div>
+    </div>
+
+    <div id="tailor-result" hidden>
+      <div id="job-header" class="job-header"></div>
+      <div id="reuse-card"></div>
+      <div class="grid2">
+        <div class="card">
+          <h3>Requirements <span class="muted small">coverage from your experience</span></h3>
+          <div id="requirements"></div>
+          <div class="legend">
+            <span><i class="dot strong"></i>backed, hands-on</span>
+            <span><i class="dot partial"></i>partly backed</span>
+            <span><i class="dot none"></i>no evidence (never added)</span>
+            <span><i class="onres">✓</i>already on your resume</span>
+          </div>
+        </div>
+        <div class="card" id="notes-card">
+          <h3>Notes</h3>
+          <div id="notes"></div>
+        </div>
+      </div>
+      <div id="plan-card" class="card" hidden>
+        <div class="plan-head">
+          <h3>Proposed changes</h3>
+          <span id="budget" class="muted small"></span>
+        </div>
+        <div id="edits"></div>
+        <div class="row end">
+          <button id="create" class="primary">Create resume</button>
+        </div>
+      </div>
+      <div id="created-card"></div>
+    </div>
+  </section>
+
+  <!-- ================= LIBRARY ================= -->
+  <section id="tab-library" class="panel">
+    <div class="library-layout">
+      <div>
+        <div id="category-filter" class="chips"></div>
+        <div id="library-list"></div>
+      </div>
+      <div id="library-detail" class="card detail" hidden></div>
+    </div>
+  </section>
+
+  <!-- ================= MY RESUME ================= -->
+  <section id="tab-resume" class="panel">
+    <div class="resume-layout">
+      <div class="card">
+        <h3>Base resume</h3>
+        <p class="muted small" id="resume-path"></p>
+        <img id="resume-preview" class="page" alt="Your base resume">
+        <label class="upload">
+          <input type="file" id="resume-file" accept="application/pdf">
+          <span>Replace with another PDF…</span>
+        </label>
+        <div id="resume-error" class="error" hidden></div>
+      </div>
+      <div>
+        <div class="card"><h3>Fonts</h3><div id="fonts"></div></div>
+        <div class="card"><h3>How it was read</h3>
+          <p class="muted small">Ids are what the edits refer to. Only bullets and skill rows are ever edited.</p>
+          <div id="structure"></div></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="modal" class="modal" hidden><img alt="Preview"><button class="close" aria-label="Close">×</button></div>
+<script src="app.js"></script>
+</body>
+</html>

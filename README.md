@@ -12,8 +12,8 @@ adds a skill or claim your work history can't back.
 Everything runs locally: one SQLite file, and local models through
 [Ollama](https://ollama.com) by default. No Docker, no database server.
 
-> **Status:** early development. Tailoring works end to end from the command line; a web UI
-> and building the experience file from GitHub are next. See [Roadmap](#roadmap).
+> **Status:** early development. Tailoring works end to end in a local web UI and from the
+> command line; building the experience file from GitHub is next. See [Roadmap](#roadmap).
 
 ---
 
@@ -166,6 +166,23 @@ uv run resumefit inspect data/resume.pdf          # how your resume was read
 uv run resumefit tailor --jd https://...          # or a .txt file, or - to paste
 ```
 
+### Web UI
+
+```bash
+uv run resumefit ui        # opens http://127.0.0.1:8765
+```
+
+- **Tailor:** paste a job description or link. See the role category, each requirement's coverage
+  from your experience, and either a saved resume that already fits or the proposed changes as
+  word-level before/after diffs. Untick any change, create the PDF, and download it. The preview
+  highlights what changed (the PDF itself is not marked).
+- **Library:** saved resumes grouped by category, with previews, what changed and why, and
+  which ones are outdated (and so won't be reused).
+- **My resume:** your base resume, how it was read (bullet and skill-row ids), the matched fonts,
+  and an upload to replace it.
+
+The UI only listens on your machine (127.0.0.1) and uses the same pipeline as the CLI.
+
 ### Models
 
 | `LLM_PROVIDER` | What it uses |
@@ -187,6 +204,7 @@ Changing the embedding model is safe: chunks are re-embedded on the next `resume
 | `resumefit status` | What's imported, embedding progress, whether the model is reachable |
 | `resumefit search "<query>"` | Search your experience (`--mode hybrid\|vector\|keyword`, `-v` for text) |
 | `resumefit eval <questions.json>` | Measure search quality on a labelled question set |
+| `resumefit ui` | Open the web UI (`--port`, `--no-browser`) |
 | `resumefit tailor --jd <url\|file\|text\|->` | Tailor your base resume to a job, or reuse a fitting one (`--fresh`, `--yes`) |
 | `resumefit library list [--category Backend]` | Saved resumes, grouped by category |
 | `resumefit library show <id>` | What a saved resume was made for and what changed |
@@ -231,7 +249,7 @@ uv run resumefit eval examples/eval-questions.json --out eval/results-sample.md
 5. ~~Job description intake, requirement coverage, edit planner with honesty checks~~
 6. ~~`resumefit tailor` with review, verified output, categorised library and reuse~~
 7. `resumefit extract` (GitHub PRs → experience file) and `resumefit init --from resume.pdf`
-8. Web UI
+8. ~~Web UI~~
 
 ## Development
 

@@ -433,6 +433,22 @@ def cmd_library_delete(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ui(args: argparse.Namespace) -> int:
+    import threading
+    import webbrowser
+
+    import uvicorn
+
+    from resumefit.web.app import create_app
+
+    url = f"http://{args.host}:{args.port}"
+    print(f"ResumeFit is running at {url}  (Ctrl+C to stop)")
+    if not args.no_browser:
+        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    uvicorn.run(create_app(), host=args.host, port=args.port, log_level="warning")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="resumefit",
@@ -514,6 +530,12 @@ def build_parser() -> argparse.ArgumentParser:
     q = library.add_parser("delete", help="remove a resume from the library")
     q.add_argument("id")
     q.set_defaults(func=cmd_library_delete)
+
+    p = sub.add_parser("ui", help="open the web UI in your browser")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--no-browser", action="store_true", help="don't open a browser tab")
+    p.set_defaults(func=cmd_ui)
 
     p = sub.add_parser("schema", help="print the experience file JSON Schema")
     p.add_argument("--out", type=Path)

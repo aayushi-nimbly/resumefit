@@ -262,6 +262,19 @@ def score_entry(entry: LibraryEntry, profile: JobProfile, data: ExperienceFile) 
     return ReuseCandidate(entry, shown, missing, score)
 
 
+def entry_staleness(
+    entry: LibraryEntry, base_hash: str | None, experience_hash: str | None
+) -> str | None:
+    """Why a saved resume is outdated (and so never reused), or None."""
+    if not entry.pdf_path.exists():
+        return "its PDF is missing"
+    if entry.base_resume_hash != base_hash:
+        return "your base resume changed since it was made"
+    if entry.experience_hash != experience_hash:
+        return "your experience data changed since it was made"
+    return None
+
+
 def find_reusable(
     store: Store,
     jd: JobDescription,
@@ -278,13 +291,7 @@ def find_reusable(
     base_hash, experience_hash = file_hash(base_resume), store.experience_hash()
 
     def staleness(entry: LibraryEntry) -> str | None:
-        if not entry.pdf_path.exists():
-            return "its PDF is missing"
-        if entry.base_resume_hash != base_hash:
-            return "your base resume changed since it was made"
-        if entry.experience_hash != experience_hash:
-            return "your experience data changed since it was made"
-        return None
+        return entry_staleness(entry, base_hash, experience_hash)
 
     entries = list_entries(store)
     if fresh:
