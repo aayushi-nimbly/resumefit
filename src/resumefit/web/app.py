@@ -5,20 +5,25 @@ person on their own machine: it listens on 127.0.0.1 and keeps prepared tailorin
 memory between "analyse" and "create".
 """
 
-import io
+import json
+import logging
 import shutil
 import uuid
 from collections import OrderedDict
 from pathlib import Path
 from typing import Annotated
 
+import httpx
 import pymupdf
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from resumefit.config import Settings, get_settings
+from resumefit.embedding import embed_pending
+from resumefit.experience.validate import validate_data
+from resumefit.importer import import_file
 from resumefit.jd import JDError, load_jd
 from resumefit.library import (
     LibraryEntry,
@@ -31,7 +36,7 @@ from resumefit.library import (
 )
 from resumefit.llm import LLMUnavailableError, get_llm
 from resumefit.resume.document import Resume
-from resumefit.resume.fonts import font_dirs
+from resumefit.resume.fonts import fetch_google_font, font_dirs
 from resumefit.resume.layout import parse_layout
 from resumefit.store import Store
 from resumefit.tailor import Prepared, TailorError, finish, output_name, prepare
@@ -50,8 +55,19 @@ class FinishRequest(BaseModel):
     accepted: list[int]
 
 
+logger = logging.getLogger(__name__)
+
+
 def _store(settings: Settings) -> Store:
     return Store(settings.db_path)
+
+
+def _embed_in_background(settings: Settings) -> None:
+    with _store(settings) as store:
+        try:
+            embed_pending(store, get_llm(settings))
+        except LLMUnavailableError as exc:
+            logger.warning("Embedding paused, model unavailable: %s", exc)
 
 
 def _bad_request(message: str, status: int = 400) -> HTTPException:
@@ -220,20 +236,75 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         data = await file.read()
         if not data.startswith(b"%PDF"):
             raise _bad_request("That isn't a PDF file.")
-        try:
-            doc = pymupdf.open(stream=io.BytesIO(data), filetype="pdf")
-            doc.close()
-        except Exception as exc:  # pymupdf raises several error types for broken files
-            raise _bad_request(f"Couldn't read that PDF: {exc}") from exc
         base = base_resume()
         base.parent.mkdir(parents=True, exist_ok=True)
+        incoming = base.with_suffix(".upload.pdf")
+        incoming.write_bytes(data)
+        try:
+            parse_layout(incoming)  # rejects scanned or unreadable PDFs before anything changes
+        except Exception as exc:  # pymupdf raises several error types for broken files
+            incoming.unlink(missing_ok=True)
+            raise _bad_request(f"Couldn't use that PDF: {exc}") from exc
         if base.exists():
             shutil.copyfile(base, base.with_suffix(".previous.pdf"))
-        base.write_bytes(data)
+        incoming.replace(base)
+        return resume_info()
+
+    @app.post("/api/resume/fonts")
+    def fetch_fonts() -> dict:
+        """Download missing fonts for the base resume from Google Fonts."""
+        base = base_resume()
+        if not base.exists():
+            raise _bad_request("Upload your resume first.", 404)
+        missing = {key.family for key in Resume.open(base, dirs).fonts.unmatched}
+        fetched, not_found = [], []
+        for family in sorted(missing):
+            try:
+                saved = fetch_google_font(family, settings.resumefit_home / "fonts")
+            except httpx.HTTPError as exc:
+                raise _bad_request(f"Couldn't reach Google Fonts: {exc}", 503) from exc
+            (fetched if saved else not_found).append(family)
+        return {"fetched": fetched, "not_found": not_found, "resume": resume_info()}
+
+    # ---------- experience ----------
+
+    @app.post("/api/experience")
+    async def upload_experience(
+        file: Annotated[UploadFile, File()], background: BackgroundTasks
+    ) -> dict:
         try:
-            return resume_info()
-        except ValueError as exc:
-            raise _bad_request(str(exc)) from exc
+            raw = json.loads(await file.read())
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise _bad_request(f"That isn't a JSON file: {exc}") from exc
+        validation = validate_data(raw)
+        if not validation.is_valid:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "message": "The experience file has errors; nothing was imported.",
+                    "errors": [str(i) for i in validation.errors[:25]],
+                    "more": max(0, len(validation.errors) - 25),
+                },
+            )
+        target = settings.resumefit_home / "experience.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+        with _store(settings) as store:
+            result = import_file(store, target, llm=None)
+        # Embedding can take a while for a large history; search works by keyword meanwhile.
+        background.add_task(_embed_in_background, settings)
+        return {
+            "projects": result.projects,
+            "pull_requests": result.pull_requests,
+            "chunks": result.chunks,
+            "warnings": len(validation.warnings),
+        }
+
+    @app.post("/api/embed")
+    def embed(background: BackgroundTasks) -> dict:
+        """Resume building the search index (e.g. after the model was started)."""
+        background.add_task(_embed_in_background, settings)
+        return {"started": True}
 
     # ---------- tailoring ----------
 

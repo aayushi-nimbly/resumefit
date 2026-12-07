@@ -1,5 +1,7 @@
+import json
 from pathlib import Path
 
+import pymupdf
 import pytest
 from fastapi.testclient import TestClient
 
@@ -83,3 +85,72 @@ def test_tailor_errors_are_readable(client: TestClient):
     assert "paste the full text" in response.json()["detail"]
     expired = client.post("/api/tailor/nope/finish", json={"accepted": []})
     assert expired.status_code == 404
+
+
+@pytest.fixture
+def fresh_client(tmp_path: Path, monkeypatch) -> TestClient:
+    """A first-time user: nothing imported, no resume."""
+    home = tmp_path / "home"
+    (home / "fonts").mkdir(parents=True)
+    for font in FONTS.glob("*.ttf"):
+        (home / "fonts" / font.name).write_bytes(font.read_bytes())
+    settings = Settings(resumefit_home=home)
+    fake = llm_for(PROFILE)
+    monkeypatch.setattr("resumefit.web.app.get_llm", lambda settings=None: fake)
+    monkeypatch.chdir(tmp_path)
+    return TestClient(create_app(settings))
+
+
+def test_first_run_setup_through_uploads(fresh_client: TestClient, tmp_path: Path):
+    status = fresh_client.get("/api/status").json()
+    assert status["experience"] is None and not status["resume"]["exists"]
+    assert fresh_client.get("/api/resume").status_code == 404
+
+    pdf = build_resume(tmp_path / "mine.pdf").read_bytes()
+    uploaded = fresh_client.post("/api/resume", files={"file": ("cv.pdf", pdf, "application/pdf")})
+    assert uploaded.status_code == 200, uploaded.text
+    assert uploaded.json()["sections"]
+
+    imported = fresh_client.post(
+        "/api/experience",
+        files={"file": ("exp.json", SAMPLE.read_bytes(), "application/json")},
+    )
+    assert imported.status_code == 200, imported.text
+    assert imported.json()["projects"] == 6
+
+    status = fresh_client.get("/api/status").json()
+    assert status["experience"]["projects"] == 6 and status["resume"]["exists"]
+    # The search index is built in the background after the import.
+    assert status["embeddings"]["embedded"] == status["embeddings"]["total"] > 0
+
+
+def test_invalid_experience_lists_errors_and_imports_nothing(fresh_client: TestClient):
+    broken = json.loads(SAMPLE.read_text())
+    broken["projects"][0]["categories"] = ["Not A Category"]
+    response = fresh_client.post(
+        "/api/experience",
+        files={"file": ("exp.json", json.dumps(broken).encode(), "application/json")},
+    )
+    assert response.status_code == 400
+    detail = response.json()["detail"]
+    assert "nothing was imported" in detail["message"]
+    assert any("unknown category" in e for e in detail["errors"])
+    assert fresh_client.get("/api/status").json()["experience"] is None
+
+    not_json = fresh_client.post(
+        "/api/experience", files={"file": ("x.json", b"{oops", "application/json")}
+    )
+    assert not_json.status_code == 400
+
+
+def test_scanned_pdf_upload_changes_nothing(fresh_client: TestClient, tmp_path: Path):
+    path = tmp_path / "scan.pdf"
+    doc = pymupdf.open()
+    doc.new_page().draw_rect(pymupdf.Rect(50, 50, 200, 200), fill=(0, 0, 0))
+    doc.save(path)
+    response = fresh_client.post(
+        "/api/resume", files={"file": ("scan.pdf", path.read_bytes(), "application/pdf")}
+    )
+    assert response.status_code == 400
+    assert "no extractable text" in response.json()["detail"]
+    assert not fresh_client.get("/api/status").json()["resume"]["exists"]

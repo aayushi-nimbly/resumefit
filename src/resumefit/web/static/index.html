@@ -20,6 +20,7 @@
 <main>
   <!-- ================= TAILOR ================= -->
   <section id="tab-tailor" class="panel active">
+    <div id="setup" class="card setup" hidden></div>
     <div class="card input-card">
       <label for="jd" class="label">Job description</label>
       <textarea id="jd" rows="9" placeholder="Paste the job description, or a link to the posting (Greenhouse, Lever, Workday, company careers pages…)"></textarea>
@@ -85,10 +86,14 @@
       <div class="card">
         <h3>Base resume</h3>
         <p class="muted small" id="resume-path"></p>
+        <div id="resume-empty" class="empty" hidden>
+          <p><b>No resume yet.</b></p>
+          <p>Upload the PDF you send to employers. ResumeFit keeps its layout and only edits a few bullets per job.</p>
+        </div>
         <img id="resume-preview" class="page" alt="Your base resume">
         <label class="upload">
           <input type="file" id="resume-file" accept="application/pdf">
-          <span>Replace with another PDF…</span>
+          <span id="resume-upload-label">Replace with another PDF…</span>
         </label>
         <div id="resume-error" class="error" hidden></div>
       </div>

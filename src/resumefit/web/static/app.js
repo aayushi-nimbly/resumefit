@@ -18,17 +18,25 @@ async function api(path, options = {}) {
   const response = await fetch(path, options);
   if (!response.ok) {
     let message = `${response.status} ${response.statusText}`;
+    let details = null;
     try {
       const body = await response.json();
-      if (body.detail) message = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
+      if (typeof body.detail === "string") message = body.detail;
+      else if (body.detail?.message) { message = body.detail.message; details = body.detail; }
+      else if (body.detail) message = JSON.stringify(body.detail);
     } catch (_) { /* not JSON */ }
-    throw new Error(message);
+    const error = new Error(message);
+    error.details = details;
+    throw error;
   }
   return response.json();
 }
 
 function showError(el, error) {
-  el.textContent = error.message || String(error);
+  const list = error.details?.errors;
+  el.innerHTML = esc(error.message || String(error)) + (list?.length
+    ? `<ul>${list.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>${error.details.more ? `<div>…and ${error.details.more} more</div>` : ""}`
+    : "");
   el.hidden = false;
 }
 
@@ -108,8 +116,88 @@ async function loadStatus() {
       : `<span class="bad" title="Start it with: ollama serve">Model offline</span>`);
     items.push(s.resume.exists ? `<span class="ok">Base resume</span>` : `<span class="bad">No base resume</span>`);
     el.innerHTML = items.join("");
+    renderSetup(s);
   } catch (e) {
     el.innerHTML = `<span class="bad">Server unreachable</span>`;
+  }
+}
+
+// ---------- first-run setup ----------
+
+let indexPoll = null;
+
+function renderSetup(s) {
+  const card = $("#setup");
+  const modelOk = s.llm.reachable && !s.llm.missing_models.length;
+  const indexed = s.embeddings.total > 0 && s.embeddings.embedded === s.embeddings.total;
+  const ready = s.resume.exists && s.experience && modelOk && indexed;
+  card.hidden = ready;
+  clearTimeout(indexPoll);
+  if (ready) return;
+
+  const step = (done, n, what, body, action = "") => `
+    <li class="step ${done ? "done" : ""}">
+      <span class="mark">${done ? "✓" : n}</span>
+      <div><div class="what">${what}</div><div class="muted small">${body}</div></div>
+      <div>${action}</div>
+    </li>`;
+  const upload = (id, accept, label) =>
+    `<label class="file-btn"><input type="file" id="${id}" accept="${accept}"><span class="secondary">${label}</span></label>`;
+
+  const modelBody = !s.llm.reachable
+    ? `ResumeFit uses a local model by default. Install <a href="https://ollama.com" target="_blank" rel="noopener">Ollama</a>, run <code>ollama serve</code>, then reload this page.`
+    : s.llm.missing_models.length
+      ? `Download the missing models: ${s.llm.missing_models.map((m) => `<code>ollama pull ${esc(m)}</code>`).join(" ")}`
+      : `${esc(s.llm.model)} is running.`;
+  const indexBody = !s.experience
+    ? "Built automatically after you add your work history."
+    : indexed
+      ? `${s.embeddings.total} pieces of your work are searchable.`
+      : `${s.embeddings.embedded} of ${s.embeddings.total} pieces indexed${modelOk ? "… this runs in the background." : ". Start the model to continue."}`;
+
+  card.innerHTML = `
+    <h3>Set up ResumeFit</h3>
+    <p class="muted small">Everything stays on this computer.</p>
+    <ol>
+      ${step(s.resume.exists, 1, "Your resume (PDF)",
+        s.resume.exists ? "Uploaded. See how it was read in <b>My resume</b>." : "The PDF you send to employers. Its layout is kept; only a few lines change per job.",
+        upload("setup-resume", "application/pdf", s.resume.exists ? "Replace" : "Upload PDF"))}
+      ${step(!!s.experience, 2, "Your work history (experience.json)",
+        s.experience
+          ? `${s.experience.projects} projects and ${s.experience.pull_requests} PRs. Upload a new export any time to update it.`
+          : `Your projects, contributions and skills: the evidence every change must be backed by. Export it from <a href="https://github.com/aayushi-nimbly/workstory-ai" target="_blank" rel="noopener">WorkStory AI</a>, or start from <a href="https://github.com/aayushi-nimbly/resumefit/blob/main/examples/sample-experience.json" target="_blank" rel="noopener">the example file</a>.`,
+        upload("setup-experience", "application/json,.json", s.experience ? "Replace" : "Upload JSON"))}
+      ${step(modelOk, 3, "Local model", modelBody)}
+      ${step(indexed, 4, "Search index", indexBody,
+        s.experience && !indexed && modelOk ? `<button class="secondary" id="setup-embed">Continue</button>` : "")}
+    </ol>
+    <div id="setup-error" class="error" hidden></div>`;
+
+  $("#setup-resume").addEventListener("change", (ev) => uploadFile(ev, "/api/resume"));
+  $("#setup-experience").addEventListener("change", (ev) => uploadFile(ev, "/api/experience"));
+  $("#setup-embed")?.addEventListener("click", async () => {
+    await api("/api/embed", { method: "POST" });
+    loadStatus();
+  });
+  // While the index is being built, refresh progress.
+  if (s.experience && !indexed && modelOk) indexPoll = setTimeout(loadStatus, 3000);
+}
+
+async function uploadFile(ev, url) {
+  const file = ev.target.files[0];
+  if (!file) return;
+  const form = new FormData();
+  form.append("file", file);
+  const label = ev.target.nextElementSibling;
+  label.textContent = "Uploading…";
+  try {
+    await api(url, { method: "POST", body: form });
+    await loadStatus();
+  } catch (e) {
+    showError($("#setup-error"), e);
+    label.textContent = "Try again";
+  } finally {
+    ev.target.value = "";
   }
 }
 
@@ -419,12 +507,18 @@ async function loadResume() {
   try {
     r = await api("/api/resume");
   } catch (e) {
-    showError(error, e);
+    const missing = e.message.startsWith("No base resume");
+    if (!missing) showError(error, e);
+    $("#resume-empty").hidden = !missing;
+    $("#resume-upload-label").textContent = "Upload your resume (PDF)…";
+    $("#resume-path").textContent = "";
     $("#resume-preview").hidden = true;
-    $("#fonts").innerHTML = "";
+    $("#fonts").innerHTML = `<p class="muted">Upload your resume first.</p>`;
     $("#structure").innerHTML = "";
     return;
   }
+  $("#resume-empty").hidden = true;
+  $("#resume-upload-label").textContent = "Replace with another PDF…";
   $("#resume-preview").hidden = false;
   $("#resume-preview").src = cacheBust("/api/resume/preview.png");
   $("#resume-path").textContent = `${r.path} · ${r.pages} page${r.pages > 1 ? "s" : ""} · body text ${r.body_size} pt`;
@@ -432,7 +526,21 @@ async function loadResume() {
       <div class="font"><span>${f.usable ? "✓" : "✗"} ${esc(f.style)}</span>
       <span class="muted">${esc(f.source)} ${Object.entries(f.location).map(([k, v]) => `${k}=${v}`).join(" ")} · ±${f.mean_error} pt</span></div>`).join("")
     + r.unmatched_fonts.map((f) => `<div class="font"><span>✗ ${esc(f.style)}</span><span class="muted">${esc(f.reason)}</span></div>`).join("")
-    + (r.unmatched_fonts.length ? `<p class="small muted">Text in these styles can't be edited. Run <code>resumefit fonts fetch data/resume.pdf</code> or add the font files to data/fonts.</p>` : "");
+    + (r.unmatched_fonts.length ? `<p class="small muted">Text in these styles can't be edited until the font is available.</p>
+        <button class="secondary" id="fetch-fonts">Download missing fonts (Google Fonts)</button>
+        <p class="small muted">Not on Google Fonts? Copy the font files into <code>data/fonts</code> and reload.</p>` : "");
+  $("#fetch-fonts")?.addEventListener("click", async (ev) => {
+    ev.target.disabled = true;
+    ev.target.textContent = "Downloading…";
+    try {
+      const result = await api("/api/resume/fonts", { method: "POST" });
+      if (result.not_found.length) showError(error, new Error(`Not on Google Fonts: ${result.not_found.join(", ")}. Copy the font files into data/fonts.`));
+      await loadResume();
+    } catch (e) {
+      showError(error, e);
+      ev.target.disabled = false;
+    }
+  });
   $("#structure").innerHTML = r.sections.map((s) => `
     <div class="sec"><h4>${esc(s.title)}</h4>
       ${s.skills.map((k) => `<div class="blk"><code>${esc(k.id)}</code><div><b>${esc(k.label)}:</b> ${k.values.map(esc).join(", ")}</div></div>`).join("")}

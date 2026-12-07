@@ -172,6 +172,9 @@ uv run resumefit tailor --jd https://...          # or a .txt file, or - to past
 uv run resumefit ui        # opens http://127.0.0.1:8765
 ```
 
+- **First run:** a setup checklist lets you upload your resume PDF and your experience file
+  (validated, with errors listed), checks the local model, and builds the search index in the
+  background. After `uv sync` and `resumefit ui`, no other commands are needed.
 - **Tailor:** paste a job description or link. See the role category, each requirement's coverage
   from your experience, and either a saved resume that already fits or the proposed changes as
   word-level before/after diffs. Untick any change, create the PDF, and download it. The preview
@@ -179,7 +182,7 @@ uv run resumefit ui        # opens http://127.0.0.1:8765
 - **Library:** saved resumes grouped by category, with previews, what changed and why, and
   which ones are outdated (and so won't be reused).
 - **My resume:** your base resume, how it was read (bullet and skill-row ids), the matched fonts,
-  and an upload to replace it.
+  an upload to replace it, and a one-click download of missing fonts from Google Fonts.
 
 The UI only listens on your machine (127.0.0.1) and uses the same pipeline as the CLI.
 
