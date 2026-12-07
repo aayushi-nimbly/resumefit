@@ -51,6 +51,7 @@ from resumefit.tailor import (
     prepare,
     replan,
 )
+from resumefit.web.editor import EditorModel, build_editor, font_bytes, page_png
 
 STATIC = Path(__file__).parent / "static"
 MAX_SESSIONS = 20
@@ -515,6 +516,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         boxes = [e.bullet.bbox for e in edits]
         (drafts / f"{session_id}.png").write_bytes(render_png(drafts / f"{session_id}.pdf", boxes))
         return {"problems": {}, "preview_url": f"/api/tailor/{session_id}/draft.png"}
+
+    editors: dict[str, EditorModel] = {}
+
+    def _editor(session_id: str) -> EditorModel:
+        prepared = _session(session_id)
+        if prepared.resume is None:
+            raise _bad_request("Nothing to edit for this job.")
+        if session_id not in editors:
+            editors[session_id] = build_editor(prepared.resume)
+            for stale in [k for k in editors if k not in sessions]:
+                editors.pop(stale, None)
+        return editors[session_id]
+
+    @app.get("/api/tailor/{session_id}/editor")
+    def editor(session_id: str) -> dict:
+        return _editor(session_id).to_json(session_id)
+
+    @app.get("/api/tailor/{session_id}/editor/page/{page}.png")
+    def editor_page(session_id: str, page: int) -> Response:
+        model = _editor(session_id)
+        if not 0 <= page < len(model.images):
+            raise _bad_request("No such page.", 404)
+        return Response(page_png(model, page), media_type="image/png")
+
+    @app.get("/api/tailor/{session_id}/editor/font/{font_id}.ttf")
+    def editor_font(session_id: str, font_id: str) -> Response:
+        model = _editor(session_id)
+        if font_id not in model.fonts:
+            raise _bad_request("No such font.", 404)
+        return Response(font_bytes(model, font_id), media_type="font/ttf")
 
     @app.get("/api/tailor/{session_id}/draft.png")
     def draft_png(session_id: str) -> Response:

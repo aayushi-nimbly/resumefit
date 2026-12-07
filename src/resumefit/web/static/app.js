@@ -349,7 +349,7 @@ function renderTailor(s) {
   renderPlan(s);
 }
 
-// ---------- plan: stretch, editing, preview ----------
+// ---------- plan and the in-page editor ----------
 
 const SOURCE_LABEL = {
   evidence: "Backed by your work",
@@ -357,128 +357,265 @@ const SOURCE_LABEL = {
   edited: "Edited by you",
 };
 
-function blockById(id) {
-  return (session?.blocks ?? []).find((b) => b.id === id);
+// The editor: the page image without its editable text, with live text laid over it.
+const editor = { lines: new Map(), model: null, scale: 1, session: null };
+
+// The PDF only ever wraps at spaces; browsers also wrap after "-" or "/". Words containing
+// them are kept whole, so the editor wraps exactly like the saved PDF.
+function keepWhole(html) {
+  return html.replace(/(^|\s)([^\s<>]*[-/][^\s<>]*)/g, '$1<span class="nw">$2</span>');
+}
+
+function markupToHtml(text) {
+  return String(text)
+    .split(/(\*\*.+?\*\*)/g)
+    .map((part) => part.startsWith("**") && part.endsWith("**") && part.length > 4
+      ? `<b>${keepWhole(esc(part.slice(2, -2)))}</b>`
+      : keepWhole(esc(part)))
+    .join("");
+}
+
+/** The edited line back to markup: bold where the text is bold, spaces outside the markers. */
+function domToMarkup(root) {
+  const pieces = [];
+  const walk = (node, bold) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      pieces.push({ text: node.textContent.replace(/ /g, " "), bold });
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    if (node.tagName === "BR") { pieces.push({ text: " ", bold }); return; }
+    const weight = parseInt(node.style?.fontWeight || "0", 10);
+    const isBold = bold || node.tagName === "B" || node.tagName === "STRONG" || weight >= 600;
+    for (const child of node.childNodes) walk(child, isBold);
+  };
+  for (const child of root.childNodes) walk(child, false);
+  let out = "";
+  for (const { text, bold } of pieces) {
+    if (!bold || !text.trim()) { out += text; continue; }
+    const lead = text.match(/^\s*/)[0], trail = text.match(/\s*$/)[0];
+    out += `${lead}**${text.trim()}**${trail}`;
+  }
+  return out.replace(/\*\*\s*\*\*/g, " ").replace(/\s+/g, " ").trim();
 }
 
 function renderPlan(s) {
   const plan = s.plan;
-  const planCard = $("#plan-card");
-  planCard.hidden = !plan && !s.blocks.length;
-  $("#preview-area").hidden = true;
   renderStretch(s);
-  if (!plan) {
-    $("#edits").innerHTML = "";
-    $("#budget").textContent = "";
-    planCard.hidden = true;
-    return;
-  }
+  const card = $("#plan-card");
+  if (!plan) { card.hidden = true; return; }
+  card.hidden = false;
   $("#budget").textContent = plan.mode === "stretch"
-    ? `Stretch mode · suggestions limited to ${plan.budget} bullets`
-    : `Realistic mode · suggestions limited to ${plan.budget} bullets, so the resume stays recognisably yours`;
-  $("#edits").innerHTML = plan.edits.length
-    ? ""
-    : `<p class="muted none-yet">No suggested changes${plan.mode === "realistic" ? " backed by your data" : ""}. You can still edit any line below, or save your base resume for this job.</p>`;
-  for (const e of plan.edits) addEditCard({
-    id: e.id, kind: e.kind, before: e.before, after: e.after, source: e.source,
-    requirements: e.requirements, project: e.project, evidence: e.evidence,
+    ? "Stretch mode · suggestions are already applied below; untick any you don't want."
+    : "Realistic mode · suggestions are already applied below and backed by your work.";
+  loadEditor(s).catch((e) => showError($("#tailor-error"), e));
+}
+
+async function loadEditor(s) {
+  const model = await api(`/api/tailor/${s.id}/editor`);
+  editor.model = model;
+  editor.session = s.id;
+  editor.lines.clear();
+
+  // The matched font files, so the text looks exactly like the PDF's.
+  const faces = model.fonts.map((f) => {
+    const face = new FontFace(`rf-${s.id}-${f.id}`, `url(${f.url})`);
+    document.fonts.add(face);
+    return face.load();
   });
-  const select = $("#add-line");
-  select.innerHTML = `<option value="">+ Edit another line…</option>` + s.blocks
-    .filter((b) => b.editable)
-    .map((b) => `<option value="${esc(b.id)}">${esc(b.id)} · ${esc(b.where)} — ${esc(b.markup.replace(/\*\*/g, "").slice(0, 70))}…</option>`)
-    .join("");
+  await Promise.all(faces);
+
+  const doc = $("#doc");
+  doc.innerHTML = "";
+  const available = Math.min(doc.clientWidth - 32, 860);
+  editor.scale = available / model.pages[0].width;
+  const k = editor.scale;
+  const pitch = model.line_pitch * k;
+  const planned = new Map((s.plan?.edits ?? []).map((e) => [e.id, e]));
+
+  const sheets = model.pages.map((page) => {
+    const sheet = document.createElement("div");
+    sheet.className = "sheet";
+    sheet.style.width = `${page.width * k}px`;
+    sheet.style.height = `${page.height * k}px`;
+    sheet.innerHTML = `<img src="${page.image_url}" alt="">`;
+    doc.appendChild(sheet);
+    return sheet;
+  });
+
+  for (const block of model.blocks) {
+    const el = document.createElement("div");
+    el.className = "line";
+    el.contentEditable = "true";
+    el.spellcheck = true;
+    el.dataset.id = block.id;
+    const family = `rf-${s.id}-${block.font}`;
+    const boldFamily = `rf-${s.id}-${block.bold_font}`;
+    const size = block.size * k;
+    Object.assign(el.style, {
+      left: `${block.x * k}px`,
+      width: `${block.width * k + 0.5}px`,
+      fontFamily: `"${family}"`,
+      fontSize: `${size}px`,
+      lineHeight: `${pitch}px`,
+      color: block.color,
+      wordSpacing: `${block.word_spacing.regular * k}px`,
+    });
+    el.style.setProperty("--bold-family", `"${boldFamily}"`);
+    el.style.setProperty("--bold-spacing", `${block.word_spacing.bold * k}px`);
+    el.style.top = `${block.baseline * k - baselineOffset(family, size, pitch)}px`;
+    sheets[block.page].appendChild(el);
+
+    const plan = planned.get(block.id);
+    const line = { block, el, original: block.markup, suggested: plan?.after ?? null, plan, current: plan?.after ?? block.markup };
+    editor.lines.set(block.id, line);
+    setLineText(line, line.current);
+
+    el.addEventListener("input", () => {
+      line.current = domToMarkup(el);
+      checkLine(line);
+      renderSidebar();
+    });
+    el.addEventListener("blur", () => {
+      // Re-render so newly typed hyphenated words are kept whole too.
+      if (el.innerHTML !== markupToHtml(line.current)) setLineText(line, line.current);
+    });
+    el.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") ev.preventDefault();  // a bullet stays one paragraph
+    });
+    el.addEventListener("paste", (ev) => {
+      ev.preventDefault();
+      const text = (ev.clipboardData || window.clipboardData).getData("text").replace(/\s+/g, " ");
+      document.execCommand("insertText", false, text);
+    });
+  }
+  applyBoldStyle();
+  $("#doc").classList.toggle("show-changes", $("#show-changes").checked);
+  renderSidebar();
+}
+
+// Bold runs use the bold font file (not synthetic bold), with its own word spacing.
+function applyBoldStyle() {
+  let style = $("#editor-bold-style");
+  if (!style) {
+    style = document.createElement("style");
+    style.id = "editor-bold-style";
+    document.head.appendChild(style);
+  }
+  style.textContent = `.line b, .line strong { font-family: var(--bold-family); word-spacing: var(--bold-spacing); }`;
+}
+
+/** Where the first line's baseline sits inside a line box of this font, size and height. */
+function baselineOffset(family, size, lineHeight) {
+  const probe = document.createElement("div");
+  probe.className = "measure";
+  probe.style.font = `${size}px "${family}"`;
+  probe.style.lineHeight = `${lineHeight}px`;
+  probe.innerHTML = `<span>Hg</span><span style="display:inline-block;width:0;height:0;vertical-align:baseline"></span>`;
+  document.body.appendChild(probe);
+  const offset = probe.lastChild.offsetTop;
+  probe.remove();
+  return offset;
+}
+
+function setLineText(line, markup) {
+  line.current = markup;
+  line.el.innerHTML = markupToHtml(markup);
+  checkLine(line);
+}
+
+function lineCount(line) {
+  const pitch = editor.model.line_pitch * editor.scale;
+  return Math.max(1, Math.round(line.el.scrollHeight / pitch));
+}
+
+function checkLine(line) {
+  const used = lineCount(line);
+  const allowed = line.block.lines;
+  line.el.classList.toggle("changed", line.current !== line.original);
+  line.el.classList.toggle("over", used > allowed);
+  line.el.classList.toggle("under", used < allowed);
+  line.el.title = used > allowed
+    ? `Needs ${used} lines; this spot has ${allowed}. Shorten it.`
+    : used < allowed ? `Fills ${used} of ${allowed} lines; add a few words or the line stays empty.` : "";
+}
+
+function renderSidebar() {
+  const suggestions = [...editor.lines.values()].filter((l) => l.plan);
+  $("#suggestions").innerHTML = suggestions.length
+    ? suggestions.map((l) => {
+        const on = l.current === l.suggested;
+        const edited = l.current !== l.suggested && l.current !== l.original;
+        const d = diffHtml(l.original, l.suggested);
+        return `<div class="sugg" data-id="${esc(l.block.id)}">
+          <label><input type="checkbox" ${on || edited ? "checked" : ""}>
+            <span><b>${l.block.kind === "skills" ? "Skills row" : "Bullet"} ${esc(l.block.id)}</b>
+            <span class="badge src-${edited ? "edited" : esc(l.plan.source)}">${edited ? SOURCE_LABEL.edited : SOURCE_LABEL[l.plan.source]}</span><br>
+            shows ${l.plan.requirements.map(esc).join(", ") || "—"}</span></label>
+          <span class="diff">${d.after}</span>
+          <button class="go">Show on page</button>
+        </div>`;
+      }).join("")
+    : `<p class="muted small">No suggestions for this job${session?.plan?.mode === "realistic" ? " backed by your data" : ""}. You can still edit any line.</p>`;
+  for (const box of $$("#suggestions .sugg")) {
+    const line = editor.lines.get(box.dataset.id);
+    $("input", box).addEventListener("change", (ev) => {
+      setLineText(line, ev.target.checked ? line.suggested : line.original);
+      renderSidebar();
+    });
+    $(".go", box).addEventListener("click", () => focusLine(line));
+  }
+
+  const edited = [...editor.lines.values()].filter((l) => l.current !== l.original);
+  $("#edit-summary").innerHTML = edited.length
+    ? edited.map((l) => {
+        const used = lineCount(l), allowed = l.block.lines;
+        const state = used > allowed ? `<span class="warn">+${used - allowed} line</span>`
+          : used < allowed ? `<span class="warn">line left empty</span>` : "✓ fits";
+        return `<div class="edited-item"><button class="go" data-id="${esc(l.block.id)}">${esc(l.block.id)}</button><span>${state}</span></div>`;
+      }).join("")
+    : "No changes yet.";
+  for (const b of $$("#edit-summary .go")) b.addEventListener("click", () => focusLine(editor.lines.get(b.dataset.id)));
   updateCreate();
 }
 
-function addEditCard(e) {
-  const edits = $("#edits");
-  if ($(`.edit[data-id="${CSS.escape(e.id)}"]`, edits)) return;
-  $(".none-yet", edits)?.remove();
-  const card = document.createElement("div");
-  card.className = "edit";
-  card.dataset.id = e.id;
-  card.dataset.before = e.before;
-  card.dataset.suggested = e.after;
-  card.dataset.source = e.source;
-  const where = e.kind === "skills" ? "Skills row" : "Bullet";
-  const block = blockById(e.id);
-  card.innerHTML = `
-    <div class="edit-top">
-      <input type="checkbox" checked aria-label="Include this change">
-      <span class="badge grey">${where} ${esc(e.id)}</span>
-      <span class="badge src-${esc(e.source)}">${SOURCE_LABEL[e.source] ?? esc(e.source)}</span>
-      ${e.requirements.length ? `<span>shows <b>${e.requirements.map(esc).join(", ")}</b></span>` : ""}
-      ${e.project ? `<span class="muted small">· ${esc(e.project)}</span>` : ""}
-      ${block ? `<span class="muted small">· ${block.lines} line${block.lines > 1 ? "s" : ""}, must stay ${block.lines}</span>` : ""}
-      <button class="remove" title="Remove">×</button>
-    </div>
-    <div class="diff">
-      <span class="k">Before</span><div class="before-view"></div>
-      <span class="k">After</span><div class="after-view"></div>
-      <span class="k">Edit</span><div><textarea spellcheck="true"></textarea><div class="fit" hidden></div></div>
-    </div>
-    ${e.evidence?.length ? `<div class="evidence">Evidence: ${e.evidence.slice(0, 3).map(esc).join(" · ")}</div>` : ""}`;
-  const area = $("textarea", card);
-  area.value = e.after;
-  const refresh = () => {
-    const d = diffHtml(card.dataset.before, area.value);
-    $(".before-view", card).innerHTML = d.before;
-    $(".after-view", card).innerHTML = d.after;
-    const edited = area.value.trim() !== card.dataset.suggested.trim();
-    const badge = $(".badge[class*=src-]", card);
-    const source = edited ? "edited" : card.dataset.source;
-    badge.className = `badge src-${source}`;
-    badge.textContent = SOURCE_LABEL[source];
-    $(".fit", card).hidden = true;
-  };
-  area.addEventListener("input", () => {
-    refresh();
-    updateCreate();
-    $("#preview-area").hidden = true;
-  });
-  $("input[type=checkbox]", card).addEventListener("change", (ev) => {
-    card.classList.toggle("off", !ev.target.checked);
-    updateCreate();
-  });
-  $(".remove", card).addEventListener("click", () => { card.remove(); updateCreate(); });
-  refresh();
-  edits.appendChild(card);
-  updateCreate();
+function focusLine(line) {
+  line.el.scrollIntoView({ behavior: "smooth", block: "center" });
+  line.el.classList.remove("flash");
+  void line.el.offsetWidth;
+  line.el.classList.add("flash");
+  line.el.focus();
 }
 
-$("#add-line").addEventListener("change", (ev) => {
-  const block = blockById(ev.target.value);
-  ev.target.value = "";
-  if (!block) return;
-  addEditCard({
-    id: block.id, kind: block.kind, before: block.markup, after: block.markup,
-    source: "edited", requirements: [], project: null, evidence: [],
-  });
-  const card = $(`.edit[data-id="${CSS.escape(block.id)}"]`);
-  card.scrollIntoView({ behavior: "smooth", block: "center" });
-  $("textarea", card).focus();
+$("#tool-bold").addEventListener("mousedown", (ev) => {
+  ev.preventDefault();  // keep the selection in the line being edited
+  document.execCommand("bold");
+  const el = document.activeElement?.closest?.(".line");
+  if (el) el.dispatchEvent(new Event("input"));
 });
+$("#show-changes").addEventListener("change", (ev) => $("#doc").classList.toggle("show-changes", ev.target.checked));
 
 function currentChanges() {
-  return $$("#edits .edit")
-    .filter((card) => $("input[type=checkbox]", card).checked)
-    .map((card) => ({ id: card.dataset.id, text: $("textarea", card).value.trim() }))
-    .filter((c) => c.text && c.text !== $(`.edit[data-id="${CSS.escape(c.id)}"]`).dataset.before);
+  return [...editor.lines.values()]
+    .filter((l) => l.current && l.current !== l.original)
+    .map((l) => ({ id: l.block.id, text: l.current }));
 }
 
 function updateCreate() {
   const n = currentChanges().length;
-  $("#create").textContent = n ? `Save & download (${n} change${n > 1 ? "s" : ""})` : "Save base resume for this job";
+  $("#create").textContent = n ? `Save & download (${n})` : "Save as is";
 }
 
 function showFitProblems(problems) {
-  for (const card of $$("#edits .edit")) {
-    const why = problems[card.dataset.id];
-    const box = $(".fit", card);
-    box.hidden = !why;
-    box.textContent = why ? `Doesn't fit: ${why}` : "";
+  for (const line of editor.lines.values()) {
+    const why = problems[line.block.id];
+    if (why) {
+      line.el.classList.add("over");
+      line.el.title = `Doesn't fit: ${why}`;
+    }
   }
+  const first = Object.keys(problems)[0];
+  if (first) focusLine(editor.lines.get(first));
 }
 
 $("#preview").addEventListener("click", async () => {
@@ -492,20 +629,15 @@ $("#preview").addEventListener("click", async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ changes: currentChanges() }),
     });
-    showFitProblems(result.problems);
-    if (result.preview_url) {
-      $("#draft").src = cacheBust(result.preview_url);
-      $("#preview-area").hidden = false;
-      $("#preview-area").scrollIntoView({ behavior: "smooth", block: "start" });
-    }
+    if (Object.keys(result.problems).length) showFitProblems(result.problems);
+    else openPreview(cacheBust(result.preview_url));
   } catch (e) {
     showError($("#tailor-error"), e);
   } finally {
     button.disabled = false;
-    button.textContent = "Preview";
+    button.textContent = "Check PDF";
   }
 });
-$("#draft").addEventListener("click", (ev) => openPreview(ev.target.src));
 
 // ---------- stretch mode ----------
 

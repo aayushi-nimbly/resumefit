@@ -81,8 +81,11 @@ Re-importing is incremental: only chunks whose text changed are re-embedded.
    use hands-on, most words from the bullet or its evidence, most of the original kept, and the
    same number of lines in the PDF. Failing rewrites get a retry with the reason, then are dropped.
 5. **You review each change** (`--yes` accepts all), then the PDF is written and verified. In the
-   web UI every change is editable, you can edit any other bullet or skills row too, and
-   *Preview* shows the draft (and which lines no longer fit) before you save and download.
+   web UI you edit **on the resume page itself**: suggestions are already applied, and you click
+   into any bullet or skills row and type, like in a document. The page is your PDF with those
+   lines removed, and the live text is drawn over it with the same font files (matched for the
+   PDF), size, colour and spacing, so it looks exactly like the result. A line turns red as soon
+   as it would need an extra line. *Check PDF* renders the real file before you save.
 
 Coverage also counts **engineering fundamentals** your history implies: code review and version
 control are *proven* by your merged PRs; OOP, design patterns and data structures are *implied*

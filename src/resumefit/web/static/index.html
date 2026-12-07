@@ -63,22 +63,34 @@
         </div>
       </div>
       <div id="stretch-card" class="card stretch" hidden></div>
-      <div id="plan-card" class="card" hidden>
-        <div class="plan-head">
-          <h3>Changes <span class="muted small">edit any text before saving · **double asterisks** make bold</span></h3>
-          <span id="budget" class="muted small"></span>
+      <div id="plan-card" class="card editor-card" hidden>
+        <div class="editor-head">
+          <div>
+            <h3>Your resume <span class="muted small">click any bullet or skills line to edit it</span></h3>
+            <div class="muted small" id="budget"></div>
+          </div>
+          <div class="toolbar">
+            <button class="tool" id="tool-bold" title="Bold (⌘B / Ctrl+B)"><b>B</b></button>
+            <label class="check small"><input type="checkbox" id="show-changes" checked> Highlight changes</label>
+          </div>
         </div>
-        <div id="edits"></div>
-        <div class="add-line">
-          <select id="add-line" aria-label="Edit another line"><option value="">+ Edit another line…</option></select>
-        </div>
-        <div id="preview-area" hidden>
-          <h3>Preview <span class="muted small">changed lines highlighted (only in the preview)</span></h3>
-          <img id="draft" class="page" alt="Preview of your edited resume">
-        </div>
-        <div class="row end">
-          <button id="preview" class="secondary">Preview</button>
-          <button id="create" class="primary">Save &amp; download</button>
+        <div class="editor-layout">
+          <div id="doc" class="doc" aria-label="Resume editor"></div>
+          <aside class="side">
+            <div class="side-box">
+              <h4>Suggested changes</h4>
+              <div id="suggestions"></div>
+            </div>
+            <div class="side-box">
+              <h4>Your edits</h4>
+              <div id="edit-summary" class="muted small">None yet.</div>
+            </div>
+            <div class="side-actions">
+              <button id="preview" class="secondary">Check PDF</button>
+              <button id="create" class="primary">Save &amp; download</button>
+            </div>
+            <p class="muted small">Lines must keep their length: red means the text needs an extra line, amber means it leaves a line empty.</p>
+          </aside>
         </div>
       </div>
       <div id="created-card"></div>

@@ -208,3 +208,45 @@ def test_stretch_mode_adds_skills_you_confirm(client: TestClient):
     assert "Kafka" not in [g["name"] for g in plan["gaps"]]
     kafka = next(e for e in plan["edits"] if "Kafka" in e["requirements"])
     assert kafka["source"] == "confirmed" and kafka["after"].endswith("Kafka")
+
+
+def test_editor_model_page_and_fonts(client: TestClient):
+    analysed = client.post("/api/tailor", json={"jd": JD_TEXT * 2}).json()
+    model = client.get(f"/api/tailor/{analysed['id']}/editor").json()
+    ids = {b["id"] for b in model["blocks"]}
+    assert {"b1", "b2", "b3", "s1", "s2"} <= ids
+    b1 = next(b for b in model["blocks"] if b["id"] == "b1")
+    assert b1["lines"] == 2 and b1["width"] > 300 and "**" in b1["markup"]
+    assert model["line_pitch"] == pytest.approx(12.0, abs=0.01)
+
+    page = client.get(model["pages"][0]["image_url"])
+    assert page.headers["content-type"] == "image/png"
+    font = client.get(model["fonts"][0]["url"])
+    assert font.headers["content-type"] == "font/ttf" and len(font.content) > 1000
+
+
+def test_editor_page_has_no_editable_text(tmp_path: Path):
+    """The page image keeps headings and labels but not the text that is edited live."""
+    import numpy as np
+
+    from resumefit.resume.document import Resume
+    from resumefit.web.editor import PAGE_DPI, build_editor
+
+    resume = Resume.open(build_resume(tmp_path / "r.pdf"), [FONTS])
+    model = build_editor(resume)
+    pix = pymupdf.Pixmap(model.images[0])
+    image = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, pix.n)
+    scale = PAGE_DPI / 72
+
+    def ink(rect) -> int:
+        x0, y0, x1, y1 = (int(v * scale) for v in rect)
+        return int((image[y0:y1, x0:x1, :3].mean(axis=2) < 128).sum())
+
+    layout = resume.layout
+    for bullet in layout.bullets:
+        assert ink(bullet.bbox) == 0, bullet.id
+    for skill in layout.skills:
+        assert ink(skill.as_bullet().bbox) == 0, skill.id
+        label = skill.label_spans[0].bbox
+        assert ink(label) > 0, skill.label  # labels stay on the page
+    assert ink(layout.section("experience").heading.spans[0].bbox) > 0
