@@ -12,8 +12,8 @@ adds a skill or claim your work history can't back.
 Everything runs locally: one SQLite file, and local models through
 [Ollama](https://ollama.com) by default. No Docker, no database server.
 
-> **Status:** early development. The experience store, search and in-place PDF editing are
-> done; job-description matching and the edit planner are next. See [Roadmap](#roadmap).
+> **Status:** early development. Tailoring works end to end from the command line; a web UI
+> and building the experience file from GitHub are next. See [Roadmap](#roadmap).
 
 ---
 
@@ -57,6 +57,51 @@ challenge, outcome, plus one per PR), and found with hybrid search:
 - merged with **Reciprocal Rank Fusion**.
 
 Re-importing is incremental: only chunks whose text changed are re-embedded.
+
+### Tailoring: what changes, and what never does
+
+`resumefit tailor --jd <url | file | text>`:
+
+1. **Reads the job:** pasted text, a file, or a URL (job boards' structured `JobPosting` data
+   when the page has it). The model extracts the stated requirements and the role's **category**
+   (*Backend, Full-stack, Frontend, AI/ML & GenAI, Data, DevOps & Platform, Mobile, Other*).
+2. **Coverage is decided by code**, not the model: a requirement is backed when your experience
+   shows a skill used hands-on, a mapped term (*message queues → Pub/Sub*), an engineering
+   category, or closely matching evidence. Requirements without evidence are listed as gaps and
+   **never added**.
+3. **Plans a few edits** (at most 30% of bullets) for backed requirements the resume doesn't show
+   yet:
+   - **Reword a bullet** about the same work, using only facts from the bullet and its evidence.
+     A bullet is only linked to a project that fits its entry: inside the job's dates, or with
+     the same name for a side project. Bullets about work that isn't in your experience file are
+     never rewritten.
+   - **Add a skill to the skills row of its kind** (by its category in your data), appending it,
+     or swapping out an item the job doesn't ask for. It is never forced into the wrong row.
+4. **Checks every rewrite by code:** no new or dropped numbers, no skill the project didn't
+   use hands-on, most words from the bullet or its evidence, most of the original kept, and the
+   same number of lines in the PDF. Failing rewrites get a retry with the reason, then are dropped.
+5. **You review each change** (`--yes` accepts all), then the PDF is written and verified.
+
+### The resume library: categorised, and reused when one fits
+
+Every tailored resume is saved to `data/library/` with its category, role, company, the job's
+requirements and the edits made. Before tailoring, the library is checked:
+
+- **The same job description again:** its resume is returned at once, with no model call.
+- **A similar job:** resumes of the **same category** are scored by code: of this job's
+  requirements your experience backs, how many does that resume already show? At 85% or more,
+  with no backed *required* item missing, it is reused, and you're told which one and what it
+  doesn't show.
+- A saved resume is **never reused after your base resume or experience file changed**.
+- `--fresh` tailors a new one anyway.
+
+```
+$ resumefit tailor --jd jobs/nova-backend.txt
+♻ A resume in your library already fits this job, so no new one was made.
+  Backend Engineer at Acme Freight (2026-12-07) · category Backend
+  Shows 12 of 12 requirements your experience backs.
+  → out/resume-acme-freight.pdf
+```
 
 ### Editing the PDF in place
 
@@ -110,12 +155,15 @@ Pick one:
 - **By hand:** copy `examples/sample-experience.json` and replace the content. Check it with
   `uv run resumefit validate my-experience.json`; errors are explained in plain words.
 
-Put your file in `data/` (git-ignored), then:
+Put your file and your resume PDF in `data/` (git-ignored; the resume as `data/resume.pdf`, or
+set `RESUME_PDF`), then:
 
 ```bash
 uv run resumefit import data/experience.json
 uv run resumefit status
 uv run resumefit search "event-driven systems with retries"
+uv run resumefit inspect data/resume.pdf          # how your resume was read
+uv run resumefit tailor --jd https://...          # or a .txt file, or - to paste
 ```
 
 ### Models
@@ -139,6 +187,11 @@ Changing the embedding model is safe: chunks are re-embedded on the next `resume
 | `resumefit status` | What's imported, embedding progress, whether the model is reachable |
 | `resumefit search "<query>"` | Search your experience (`--mode hybrid\|vector\|keyword`, `-v` for text) |
 | `resumefit eval <questions.json>` | Measure search quality on a labelled question set |
+| `resumefit tailor --jd <url\|file\|text\|->` | Tailor your base resume to a job, or reuse a fitting one (`--fresh`, `--yes`) |
+| `resumefit library list [--category Backend]` | Saved resumes, grouped by category |
+| `resumefit library show <id>` | What a saved resume was made for and what changed |
+| `resumefit library match --jd ...` | Check whether a saved resume fits a job, without changing anything |
+| `resumefit library delete <id>` | Remove a saved resume |
 | `resumefit inspect <resume.pdf>` | Show how the resume was read: sections, bullet ids, skills, matched fonts |
 | `resumefit edit <resume.pdf> --bullet b3 --text "..."` | Replace one bullet in place (bold with `**...**`) and verify it |
 | `resumefit fonts fetch <resume.pdf>` | Download fonts the resume needs from Google Fonts |
@@ -175,9 +228,8 @@ uv run resumefit eval examples/eval-questions.json --out eval/results-sample.md
 2. ~~Hybrid search + evaluation~~
 3. ~~PDF layout parser: sections, roles, bullets, skills, with each bullet's exact position~~
 4. ~~In-place PDF writer: matched fonts, same line breaks, pixel and text-layer verification~~
-5. Job description from text or URL, requirement coverage, edit planner with a change budget,
-   honesty checks (every edited bullet cites evidence; numbers only from recorded metrics)
-6. `resumefit tailor`: review changes in the terminal, write the edited PDF and a gap report
+5. ~~Job description intake, requirement coverage, edit planner with honesty checks~~
+6. ~~`resumefit tailor` with review, verified output, categorised library and reuse~~
 7. `resumefit extract` (GitHub PRs → experience file) and `resumefit init --from resume.pdf`
 8. Web UI
 

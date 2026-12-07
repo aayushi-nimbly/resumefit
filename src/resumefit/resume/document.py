@@ -42,11 +42,19 @@ class Resume:
         fonts = match_fonts(spans, font_dirs)
         return cls(layout, fonts, infer_wrap_width(layout, fonts))
 
+    @property
+    def right_edge(self) -> float:
+        return min(b.text_x0 for b in self.layout.bullets) + self.wrap_width
+
+    def blocks(self) -> list[Bullet]:
+        """Everything editable: bullets, and skill rows (their values) as `s1`, `s2`, ..."""
+        return self.layout.bullets + [k.as_bullet() for k in self.layout.skills]
+
     def bullet(self, bullet_id: str) -> Bullet:
-        for bullet in self.layout.bullets:
+        for bullet in self.blocks():
             if bullet.id == bullet_id:
                 return bullet
-        raise KeyError(f"no bullet '{bullet_id}' (see `resumefit inspect`)")
+        raise KeyError(f"no bullet or skill row '{bullet_id}' (see `resumefit inspect`)")
 
     def markup(self, bullet_id: str) -> str:
         return bullet_markup(self.bullet(bullet_id))
@@ -59,7 +67,7 @@ class Resume:
     def check(self, edit: Edit) -> str | None:
         """Why an edit cannot be applied, or None if it fits."""
         try:
-            plan_lines(edit, self.fonts, self.wrap_width)
+            plan_lines(edit, self.fonts, self.right_edge)
         except FitError as exc:
             return str(exc)
         return None

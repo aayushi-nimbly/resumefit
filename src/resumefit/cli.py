@@ -233,6 +233,206 @@ def cmd_edit(args: argparse.Namespace) -> int:
     return 0 if v.ok else 1
 
 
+def _load_jd(value: str):
+    from resumefit.jd import load_jd
+
+    if value == "-":
+        value = sys.stdin.read()
+    return load_jd(value)
+
+
+def _print_reuse(candidate, exact: bool, output: Path) -> None:
+    entry = candidate.entry
+    print("♻ A resume in your library already fits this job, so no new one was made.")
+    print(f"  {entry.label} · category {entry.category} · id {entry.id}")
+    if exact:
+        print("  It was made for this same job description.")
+    else:
+        total = len(candidate.shown) + len(candidate.missing)
+        print(f"  Shows {len(candidate.shown)} of {total} requirements your experience backs.")
+        if candidate.missing:
+            names = ", ".join(
+                f"{r.name} ({r.importance.replace('_', ' ')})" for r in candidate.missing
+            )
+            print(f"  Not shown: {names}")
+    print(f"  → {output}")
+    print("  Run with --fresh to tailor a new one anyway.")
+
+
+def _review(edits, accept_all: bool):
+    accepted = []
+    for i, edit in enumerate(edits, start=1):
+        print(f"\n[{i}/{len(edits)}] {edit.bullet.id} · shows: {', '.join(edit.requirements)}")
+        print(f"  before: {edit.before}")
+        print(f"  after:  {edit.after}")
+        print(f"  evidence: {'; '.join(edit.evidence[:3])}")
+        if accept_all:
+            accepted.append(edit)
+            continue
+        while True:
+            answer = input("  Keep this change? [y]es / [n]o / [q]uit review: ").strip().lower()
+            if answer in ("y", "yes", "n", "no", "q", "quit"):
+                break
+        if answer.startswith("q"):
+            break
+        if answer.startswith("y"):
+            accepted.append(edit)
+    return accepted
+
+
+def cmd_tailor(args: argparse.Namespace) -> int:
+    from resumefit.jd import JDError
+    from resumefit.resume.fonts import font_dirs
+    from resumefit.tailor import TailorError, deliver, finish, prepare
+
+    settings = get_settings()
+    try:
+        jd = _load_jd(args.jd)
+    except JDError as exc:
+        print(f"✗ {exc}")
+        return 1
+    base = args.resume or settings.base_resume
+    llm = get_llm()
+    with _store() as store:
+        try:
+            print("Reading the job description…")
+            prepared = prepare(
+                store, llm, jd, base, font_dirs(settings.resumefit_home), fresh=args.fresh
+            )
+        except TailorError as exc:
+            print(f"✗ {exc}")
+            return 1
+        if prepared.decision.reuse is not None:
+            out = deliver(prepared.decision.reuse.entry, args.out_dir)
+            _print_reuse(prepared.decision.reuse, prepared.decision.exact, out)
+            return 0
+
+        profile, plan = prepared.profile, prepared.plan
+        seniority = f", {profile.seniority}" if profile.seniority else ""
+        company = f" at {profile.company}" if profile.company else ""
+        print(f"\n{profile.role}{company} · category {profile.category.value}{seniority}")
+        for candidate in prepared.decision.considered[:3]:
+            why = candidate.stale or (
+                f"shows {len(candidate.shown)}/{len(candidate.shown) + len(candidate.missing)}"
+                " backed requirements"
+            )
+            print(f"  Library: not reusing {candidate.entry.label}: {why}")
+        if plan.already_shown:
+            print(f"Already on your resume: {', '.join(plan.already_shown)}")
+        if plan.gaps:
+            print(
+                f"No evidence in your experience (left out): {', '.join(r.name for r in plan.gaps)}"
+            )
+        if plan.unplaced:
+            print(f"Backed, but no fitting place on the resume: {', '.join(plan.unplaced)}")
+            print("  (no bullet about that work, no skills row of that kind, or no room)")
+        for bullet_id, why in plan.rejected:
+            print(f"Dropped a rewrite of {bullet_id}: {why}")
+        if not plan.edits:
+            print("\nNo changes needed or possible; saving your base resume for this job.")
+        else:
+            print(f"\n{len(plan.edits)} proposed change(s) (at most {plan.budget} allowed):")
+        accepted = _review(plan.edits, args.yes) if plan.edits else []
+        try:
+            done = finish(store, prepared, accepted, base, settings.library_dir, args.out_dir)
+        except TailorError as exc:
+            print(f"✗ {exc}")
+            return 1
+    print(f"\n✓ Saved to the library as {done.entry.id} ({done.entry.category})")
+    print(
+        f"  Requirements shown: {len(done.shown_before)} → {len(done.shown_after)} "
+        f"of {len(done.backed)} your experience backs"
+    )
+    print(f"  → {done.output}")
+    return 0
+
+
+def cmd_library_list(args: argparse.Namespace) -> int:
+    from resumefit.library import list_entries
+
+    with _store() as store:
+        entries = list_entries(store, args.category)
+    if not entries:
+        print("The library is empty." if not args.category else f"No resumes in {args.category}.")
+        return 0
+    by_category: dict[str, list] = {}
+    for entry in entries:
+        by_category.setdefault(entry.category, []).append(entry)
+    for category in sorted(by_category):
+        print(f"{category} ({len(by_category[category])})")
+        for entry in by_category[category]:
+            edits = f"{len(entry.edits)} edit" + ("s" if len(entry.edits) != 1 else "")
+            print(f"  {entry.id}  {entry.label} · {edits}")
+    return 0
+
+
+def cmd_library_show(args: argparse.Namespace) -> int:
+    from resumefit.library import get_entry
+
+    with _store() as store:
+        try:
+            entry = get_entry(store, args.id)
+        except KeyError as exc:
+            print(f"✗ {exc.args[0]}")
+            return 1
+    print(f"{entry.label} · category {entry.category} · id {entry.id}")
+    print(f"PDF: {entry.pdf_path}")
+    print(f"JD: {entry.jd_source}")
+    backed = [r for r in entry.profile.requirements if r.backed]
+    gaps = [r for r in entry.profile.requirements if not r.backed]
+    print(f"Backed requirements: {', '.join(r.name for r in backed) or 'none'}")
+    print(f"Not backed: {', '.join(r.name for r in gaps) or 'none'}")
+    for edit in entry.edits:
+        print(f"\n  {edit['bullet']} · shows {', '.join(edit['requirements'])}")
+        print(f"    before: {edit['before']}")
+        print(f"    after:  {edit['after']}")
+    return 0
+
+
+def cmd_library_match(args: argparse.Namespace) -> int:
+    from resumefit.jd import JDError
+    from resumefit.library import find_reusable
+    from resumefit.requirements import analyse
+
+    settings = get_settings()
+    try:
+        jd = _load_jd(args.jd)
+    except JDError as exc:
+        print(f"✗ {exc}")
+        return 1
+    base = args.resume or settings.base_resume
+    with _store() as store:
+        decision = find_reusable(store, jd, None, base)
+        if decision.reuse is None:
+            profile = analyse(store, get_llm(), jd.text, jd.company)
+            print(f"{profile.role} · category {profile.category.value}")
+            decision = find_reusable(store, jd, profile, base)
+    if decision.reuse is not None:
+        print(f"✓ Reusable: {decision.reuse.entry.label} ({decision.reuse.entry.id})")
+    else:
+        print("✗ Nothing in the library fits; `resumefit tailor` would make a new one.")
+    for candidate in decision.considered:
+        why = candidate.stale or ", ".join(r.name for r in candidate.missing) or "-"
+        print(
+            f"  {candidate.score:.0%}  {candidate.entry.label}  "
+            f"{'(reusable)' if candidate.reusable else f'missing/stale: {why}'}"
+        )
+    return 0
+
+
+def cmd_library_delete(args: argparse.Namespace) -> int:
+    from resumefit.library import delete_entry
+
+    with _store() as store:
+        try:
+            entry = delete_entry(store, args.id)
+        except KeyError as exc:
+            print(f"✗ {exc.args[0]}")
+            return 1
+    print(f"✓ Deleted {entry.label} ({entry.id})")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="resumefit",
@@ -288,6 +488,32 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--text", required=True, help="new text; mark bold with **like this**")
     p.add_argument("--out", type=Path)
     p.set_defaults(func=cmd_edit)
+
+    p = sub.add_parser("tailor", help="tailor your resume to a job (or reuse a fitting one)")
+    p.add_argument(
+        "--jd", required=True, help="job description: URL, text file, text, or - for stdin"
+    )
+    p.add_argument("--resume", type=Path, help="base resume PDF (default: RESUME_PDF)")
+    p.add_argument("--out-dir", type=Path, default=Path("out"))
+    p.add_argument("--fresh", action="store_true", help="make a new one even if one fits")
+    p.add_argument("-y", "--yes", action="store_true", help="accept every proposed change")
+    p.set_defaults(func=cmd_tailor)
+
+    p = sub.add_parser("library", help="resumes generated so far, by category")
+    library = p.add_subparsers(dest="library_command", required=True)
+    q = library.add_parser("list", help="list saved resumes grouped by category")
+    q.add_argument("--category", help="only this category, e.g. Backend")
+    q.set_defaults(func=cmd_library_list)
+    q = library.add_parser("show", help="what a saved resume was made for and what changed")
+    q.add_argument("id")
+    q.set_defaults(func=cmd_library_show)
+    q = library.add_parser("match", help="check whether a saved resume fits a job (no changes)")
+    q.add_argument("--jd", required=True)
+    q.add_argument("--resume", type=Path)
+    q.set_defaults(func=cmd_library_match)
+    q = library.add_parser("delete", help="remove a resume from the library")
+    q.add_argument("id")
+    q.set_defaults(func=cmd_library_delete)
 
     p = sub.add_parser("schema", help="print the experience file JSON Schema")
     p.add_argument("--out", type=Path)

@@ -12,6 +12,8 @@ class Settings(BaseSettings):
 
     # Folder for the database and personal files. Git-ignored by default.
     resumefit_home: Path = Path("data")
+    # Your base resume (the one every tailored version starts from). Default: <home>/resume.pdf
+    resume_pdf: Path | None = None
     log_level: str = "WARNING"
 
     llm_provider: Literal["ollama", "openai"] = "ollama"
@@ -36,6 +38,14 @@ class Settings(BaseSettings):
     @property
     def db_path(self) -> Path:
         return self.resumefit_home / "resumefit.db"
+
+    @property
+    def base_resume(self) -> Path:
+        return self.resume_pdf or self.resumefit_home / "resume.pdf"
+
+    @property
+    def library_dir(self) -> Path:
+        return self.resumefit_home / "library"
 
 
 @lru_cache

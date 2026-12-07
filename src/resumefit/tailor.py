@@ -1,0 +1,146 @@
+"""Tailor the base resume to a job description, or reuse one from the library.
+
+`prepare` decides what to do (reuse, or a plan of edits to review); `finish` writes the accepted
+edits, verifies the PDF and saves it to the library. The review in between belongs to the caller
+(the CLI asks per edit).
+"""
+
+import re
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from resumefit.jd import JobDescription
+from resumefit.library import (
+    LibraryEntry,
+    ReuseDecision,
+    find_reusable,
+    requirement_terms,
+    save_entry,
+    shows,
+)
+from resumefit.llm import LLMProvider
+from resumefit.planner import Plan, ProposedEdit, plan_edits
+from resumefit.requirements import JobProfile, analyse
+from resumefit.resume.document import Resume
+from resumefit.resume.writer import Edit
+from resumefit.store import Store
+
+
+@dataclass
+class Prepared:
+    jd: JobDescription
+    decision: ReuseDecision
+    profile: JobProfile | None = None
+    resume: Resume | None = None
+    plan: Plan | None = None
+
+
+@dataclass
+class Finished:
+    entry: LibraryEntry
+    output: Path
+    shown_before: list[str] = field(default_factory=list)
+    shown_after: list[str] = field(default_factory=list)
+    backed: list[str] = field(default_factory=list)
+
+
+class TailorError(RuntimeError):
+    pass
+
+
+def prepare(
+    store: Store,
+    llm: LLMProvider,
+    jd: JobDescription,
+    base_resume: Path,
+    font_dirs: list[Path],
+    *,
+    fresh: bool = False,
+) -> Prepared:
+    if not base_resume.exists():
+        raise TailorError(
+            f"Base resume not found at {base_resume}. Copy your resume PDF there, or set "
+            "RESUME_PDF in .env."
+        )
+    store.require_experience()
+    if not fresh:
+        exact = find_reusable(store, jd, None, base_resume)
+        if exact.reuse is not None:
+            return Prepared(jd, exact)
+
+    profile = analyse(store, llm, jd.text, jd.company)
+    decision = find_reusable(store, jd, profile, base_resume, fresh=fresh)
+    if decision.reuse is not None and not fresh:
+        return Prepared(jd, decision, profile)
+
+    resume = Resume.open(base_resume, font_dirs)
+    plan = plan_edits(store, llm, resume, profile)
+    return Prepared(jd, ReuseDecision(None, considered=decision.considered), profile, resume, plan)
+
+
+def output_name(profile: JobProfile) -> str:
+    who = profile.company or profile.role
+    return "resume-" + re.sub(r"[^a-z0-9]+", "-", who.lower()).strip("-")[:40] + ".pdf"
+
+
+def deliver(entry: LibraryEntry, out_dir: Path) -> Path:
+    """Copy a library resume to the output folder under a friendly name."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = out_dir / output_name(entry.profile)
+    shutil.copyfile(entry.pdf_path, target)
+    return target
+
+
+def _shown(text: str, profile: JobProfile, store: Store) -> list[str]:
+    data = store.require_experience()
+    return [
+        r.name for r in profile.requirements if r.backed and shows(text, requirement_terms(r, data))
+    ]
+
+
+def finish(
+    store: Store,
+    prepared: Prepared,
+    accepted: list[ProposedEdit],
+    base_resume: Path,
+    library_dir: Path,
+    out_dir: Path,
+) -> Finished:
+    assert prepared.resume is not None and prepared.profile is not None
+    from resumefit.library import pdf_text
+
+    resume, profile = prepared.resume, prepared.profile
+    work = library_dir / ".work.pdf"
+    if accepted:
+        outcome = resume.apply([Edit(e.bullet, e.after) for e in accepted], work)
+        if not outcome.verification.ok:
+            work.unlink(missing_ok=True)
+            raise TailorError(
+                "The edited PDF failed verification "
+                f"({outcome.verification.changed_pixels_outside} pixels changed outside the "
+                f"edits, text check {outcome.verification.text_ok}). Nothing was saved."
+            )
+    else:
+        library_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(base_resume, work)
+
+    edits = [
+        {
+            "bullet": e.bullet.id,
+            "before": e.before,
+            "after": e.after,
+            "requirements": e.requirements,
+            "project": e.project_id,
+        }
+        for e in accepted
+    ]
+    entry = save_entry(store, library_dir, work, prepared.jd, profile, base_resume, edits)
+    work.unlink(missing_ok=True)
+    return Finished(
+        entry=entry,
+        output=deliver(entry, out_dir),
+        shown_before=_shown(pdf_text(base_resume), profile, store),
+        shown_after=_shown(entry.resume_text, profile, store),
+        backed=[r.name for r in profile.requirements if r.backed],
+    )

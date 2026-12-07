@@ -93,3 +93,9 @@ def targets_for(phrase: str) -> list[str]:
         if re.search(rf"(?<![\w/]){re.escape(term)}(?![\w/])", text):
             found += [t for t in targets if t not in found]
     return found
+
+
+def terms_in(phrase: str) -> list[str]:
+    """The vocabulary terms found in a phrase ("LLM features" -> ["llm"])."""
+    text = f" {normalise(phrase)} "
+    return [term for term in TERMS if re.search(rf"(?<![\w/]){re.escape(term)}(?![\w/])", text)]

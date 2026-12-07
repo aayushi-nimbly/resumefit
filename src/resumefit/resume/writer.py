@@ -205,7 +205,14 @@ def infer_wrap_width(layout: ResumeLayout, fonts: FontReport) -> float:
 # ---------- writing ----------
 
 
-def plan_lines(edit: Edit, fonts: FontReport, wrap_width: float) -> tuple[Typesetter, list[Line]]:
+def text_right_edge(layout: ResumeLayout, fonts: FontReport) -> float:
+    """The x where the document wraps body text (bullets and skill rows share it)."""
+    return min(b.text_x0 for b in layout.bullets) + infer_wrap_width(layout, fonts)
+
+
+def plan_lines(edit: Edit, fonts: FontReport, right_edge: float) -> tuple[Typesetter, list[Line]]:
+    """Wrap the new text between the row's text start and `right_edge` (where the document
+    wraps text)."""
     setter = bullet_typesetter(edit.bullet, fonts)
     words = to_words(edit.markup)
     if not words:
@@ -213,7 +220,7 @@ def plan_lines(edit: Edit, fonts: FontReport, wrap_width: float) -> tuple[Typese
     missing = setter.missing_glyphs(words)
     if missing:
         raise FitError(f"font has no glyphs for: {''.join(sorted(missing))}")
-    lines = setter.wrap(words, wrap_width)
+    lines = setter.wrap(words, right_edge - edit.bullet.text_x0)
     if len(lines) != edit.bullet.line_count:
         raise FitError(
             f"needs {len(lines)} line(s), the original has {edit.bullet.line_count}; "
@@ -254,9 +261,9 @@ def apply_edits(
 
     Every edit is checked before anything is written, so either all edits apply or none do.
     """
-    wrap_width = infer_wrap_width(layout, fonts)
-    right = max(b.text_x0 for b in layout.bullets) + wrap_width + 2
-    planned = [(edit, *plan_lines(edit, fonts, wrap_width)) for edit in edits]
+    right_edge = text_right_edge(layout, fonts)
+    right = right_edge + 2
+    planned = [(edit, *plan_lines(edit, fonts, right_edge)) for edit in edits]
 
     doc = pymupdf.open(layout.path)
     try:

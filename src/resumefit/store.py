@@ -8,6 +8,7 @@ One person's work history is a few thousand chunks at most, so chunks and embedd
 loaded into memory and compared exactly (no approximate vector index needed).
 """
 
+import hashlib
 import json
 import sqlite3
 from dataclasses import dataclass, field
@@ -46,6 +47,24 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
     content,
     tokenize = 'porter unicode61'
 );
+CREATE TABLE IF NOT EXISTS resumes (
+    id               TEXT PRIMARY KEY,
+    created_at       TEXT NOT NULL,
+    category         TEXT NOT NULL,
+    role             TEXT NOT NULL,
+    company          TEXT,
+    seniority        TEXT,
+    jd_fingerprint   TEXT NOT NULL,
+    jd_source        TEXT NOT NULL,
+    jd_text          TEXT NOT NULL,
+    profile          TEXT NOT NULL,
+    base_resume_hash TEXT NOT NULL,
+    experience_hash  TEXT NOT NULL,
+    pdf_path         TEXT NOT NULL,
+    edits            TEXT NOT NULL DEFAULT '[]',
+    resume_text      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS resumes_category ON resumes (category);
 """
 
 
@@ -128,6 +147,11 @@ class Store:
         self.set_meta("experience_source", source)
         self.set_meta("imported_at", datetime.now(UTC).isoformat())
         self._experience = data
+
+    def experience_hash(self) -> str | None:
+        """Changes whenever a different experience file is imported."""
+        raw = self.get_meta("experience")
+        return hashlib.sha256(raw.encode()).hexdigest()[:16] if raw is not None else None
 
     def experience(self) -> ExperienceFile | None:
         if self._experience is None:

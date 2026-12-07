@@ -1,5 +1,7 @@
 """Small lookups over an experience file."""
 
+import re
+
 from resumefit.experience.models import ExperienceFile, Involvement
 
 INVOLVEMENT_RANK = {member.value: rank for rank, member in enumerate(Involvement)}
@@ -22,3 +24,18 @@ def skill_lookup(data: ExperienceFile) -> dict[str, str]:
 
 def project_names(data: ExperienceFile) -> dict[str, str]:
     return {p.id: p.name for p in data.projects}
+
+
+VENDOR_PREFIXES = ("Google Cloud ", "Google ", "Amazon ", "AWS ", "Azure ", "Microsoft ", "Apache ")
+
+
+def short_forms(skill_name: str) -> set[str]:
+    """How a resume may shorten a vendor-prefixed skill: "Google Cloud Pub/Sub" -> "Cloud Pub/Sub",
+    "Pub/Sub". A single generic word ("Google Cloud Storage" -> "Storage") is not a short form."""
+    forms = set()
+    for prefix in VENDOR_PREFIXES:
+        if skill_name.startswith(prefix):
+            rest = skill_name[len(prefix) :].strip()
+            if len(rest.split()) >= 2 or re.search(r"[^A-Za-z ]", rest):
+                forms.add(rest)
+    return forms

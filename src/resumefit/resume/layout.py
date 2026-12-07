@@ -179,6 +179,10 @@ class SkillLine:
     def values_x0(self) -> float:
         return self.value_rows[0].spans[0].bbox[0]
 
+    def as_bullet(self) -> "Bullet":
+        """The values as an editable text block (the label stays as it is)."""
+        return Bullet(id=self.id, glyph=self.label_spans[-1], rows=self.value_rows, page=self.page)
+
 
 @dataclass
 class Entry:
